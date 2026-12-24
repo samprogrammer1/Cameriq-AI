@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import time
+import cv2
 import httpx
 import numpy as np
 from app.camera_doctor.analyzer import CameraDoctorAnalyzer
@@ -11,15 +12,29 @@ from app.config import settings
 
 logger = logging.getLogger("cameriq.stream_monitor")
 
-SNAPSHOT_DIR = Path("snapshots")
+SNAPSHOT_DIR = Path(__file__).resolve().parents[4] / "snapshots"
 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def classify_severity(confidence: float, shadow_mode: bool = False) -> str | None:
+def _load_super_admin_secret() -> str:
+    env_val = os.getenv("SUPER_ADMIN_SECRET")
+    if env_val:
+        return env_val
+    root_env = Path(__file__).resolve().parents[4] / ".env"
+    if root_env.exists():
+        for line in root_env.read_text(encoding="utf-8").splitlines():
+            if line.startswith("SUPER_ADMIN_SECRET="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return "cameriq_super_admin_dev_key"
+
+
+def classify_severity(
+    confidence: float, shadow_mode: bool = False, area_ratio: float | None = None
+) -> str | None:
     """
     3-Zone Confidence Tiering:
-      shadow_mode=True -> always LOW (silent logging during 7-day pilot validation, no siren)
-      >= 0.80 -> CRITICAL (large confirmed fire; siren + voice)
+      shadow_mode=True -> always LOW (silent logging during pilot validation, no siren)
+      >= 0.80 -> CRITICAL (confirmed fire; siren + voice)
       0.65..0.79 -> HIGH (small confirmed flickering flame with halo; siren + voice)
       0.55..0.64 -> MEDIUM (silent review queue only; no siren)
       < 0.55 -> None (dropped)
@@ -28,20 +43,108 @@ def classify_severity(confidence: float, shadow_mode: bool = False) -> str | Non
         return None
     if shadow_mode:
         return "LOW"
-    if confidence >= 0.80:
+    # Small/initial flame (e.g. matchstick/tuli) -> MEDIUM (green/warning overlay, no full siren)
+    if area_ratio is not None and area_ratio < 0.015 and confidence < 0.78:
+        return "MEDIUM"
+    if confidence >= 0.80 or (area_ratio is not None and area_ratio >= 0.04):
         return "CRITICAL"
     if confidence >= 0.65:
         return "HIGH"
     return "MEDIUM"
 
 
+class YoloOnnxFireDetector:
+    """YOLOv8/YOLO11 ONNX Fire & Smoke detector (runs on CPU via onnxruntime)."""
+
+    def __init__(self, model_path: str) -> None:
+        self.session = None
+        self.input_name: str | None = None
+        self.input_h: int = 640
+        self.input_w: int = 640
+        self.class_names: dict[int, str] = {0: "fire", 1: "smoke"}
+        path = Path(model_path)
+        if path.exists():
+            try:
+                import ast
+                import onnxruntime as ort
+
+                self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                inp = self.session.get_inputs()[0]
+                self.input_name = inp.name
+                if len(inp.shape) == 4:
+                    if isinstance(inp.shape[2], int) and inp.shape[2] > 0:
+                        self.input_h = int(inp.shape[2])
+                    if isinstance(inp.shape[3], int) and inp.shape[3] > 0:
+                        self.input_w = int(inp.shape[3])
+                meta = self.session.get_modelmeta().custom_metadata_map
+                if "names" in meta:
+                    parsed = ast.literal_eval(meta["names"])
+                    if isinstance(parsed, dict):
+                        self.class_names = {int(k): str(v) for k, v in parsed.items()}
+                logger.info(
+                    "Loaded YOLO ONNX model from %s (input=%dx%d, classes=%s)",
+                    path,
+                    self.input_w,
+                    self.input_h,
+                    self.class_names,
+                )
+            except Exception as exc:
+                logger.warning("Failed to load ONNX fire model %s: %s", path, exc)
+
+    @property
+    def available(self) -> bool:
+        return self.session is not None and self.input_name is not None
+
+    def detect(
+        self, frame_rgb: np.ndarray, confidence_threshold: float
+    ) -> tuple[bool, float, dict[str, float] | None, str]:
+        if not self.available or frame_rgb.size == 0:
+            return False, 0.0, None, "fire"
+
+        resized = cv2.resize(frame_rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
+        blob = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+        outputs = self.session.run(None, {self.input_name: blob})  # type: ignore[union-attr]
+        preds = np.squeeze(outputs[0])
+        if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
+            preds = preds.T  # (N, 4 + num_classes)
+
+        if preds.ndim != 2 or preds.shape[1] < 5:
+            return False, 0.0, None, "fire"
+
+        boxes_xywh = preds[:, :4]
+        class_scores = preds[:, 4:]
+        best_classes = class_scores.argmax(axis=1)
+        best_scores = class_scores.max(axis=1)
+        mask = best_scores >= max(0.35, confidence_threshold)
+        if not np.any(mask):
+            return False, 0.0, None, "fire"
+
+        idx = int(np.argmax(best_scores))
+        conf = float(best_scores[idx])
+        cls_id = int(best_classes[idx])
+        label = self.class_names.get(cls_id, "fire")
+        cx, cy, bw, bh = boxes_xywh[idx]
+        x1 = max(0.0, min(1.0, float((cx - bw / 2.0) / self.input_w)))
+        y1 = max(0.0, min(1.0, float((cy - bh / 2.0) / self.input_h)))
+        x2 = max(0.0, min(1.0, float((cx + bw / 2.0) / self.input_w)))
+        y2 = max(0.0, min(1.0, float((cy + bh / 2.0) / self.input_h)))
+        if x2 <= x1 or y2 <= y1:
+            return False, 0.0, None, label
+
+        return True, round(min(0.99, conf), 3), {
+            "x1": round(x1, 4),
+            "y1": round(y1, 4),
+            "x2": round(x2, 4),
+            "y2": round(y2, 4),
+        }, label
+
+
 def detect_fire_in_rgb(
     frame: np.ndarray, confidence_threshold: float
 ) -> tuple[bool, float, dict[str, float] | None]:
     """
-    Deterministic RGB flame chromaticity + outer orange-red halo detector.
-    Rejects uniform white/yellow flashlights lacking an orange-red outer flame halo.
-    Returns (detected, confidence, normalized_bbox). Never fabricates detections on normal scenes.
+    Flame chromaticity + outer orange-red halo detector tuned to catch small
+    burning paper/matchstick flames while rejecting uniform white/yellow flashlights.
     """
     if frame.size == 0:
         return False, 0.0, None
@@ -51,17 +154,17 @@ def detect_fire_in_rgb(
     g = frame[:, :, 1].astype(np.int16)
     b = frame[:, :, 2].astype(np.int16)
 
-    flame_mask = (r > 200) & (g > 75) & (b < 150) & (r > g + 15) & (g > b + 15)
-    halo_mask = (r > 190) & (g >= 50) & (g <= 155) & (b < 95) & (r > g + 35)
+    flame_mask = (r > 195) & (g > 70) & (b < 165) & (r > g + 12) & (g > b + 12)
+    halo_mask = (r > 180) & (g >= 45) & (g <= 165) & (b < 105) & (r > g + 30)
 
     flame_ratio = float(flame_mask.mean())
     halo_ratio = float(halo_mask.mean())
 
-    # Require at least 0.12% flame pixels AND an orange-red outer halo
-    if flame_ratio < 0.0012 or halo_ratio < 0.0004:
+    # Sensitive enough for burning paper (~0.035% of frame) while still requiring an orange-red outer halo
+    if flame_ratio < 0.00035 or halo_ratio < 0.00015:
         return False, 0.0, None
 
-    ys, xs = np.where(flame_mask)
+    ys, xs = np.where(flame_mask | halo_mask)
     bbox = {
         "x1": round(float(xs.min()) / w, 4),
         "y1": round(float(ys.min()) / h, 4),
@@ -69,7 +172,7 @@ def detect_fire_in_rgb(
         "y2": round(float(ys.max() + 1) / h, 4),
     }
 
-    confidence = min(0.99, round(0.65 + flame_ratio * 25.0, 3))
+    confidence = min(0.99, round(0.66 + flame_ratio * 30.0, 3))
     if confidence < confidence_threshold:
         return False, confidence, None
     return True, confidence, bbox
@@ -79,7 +182,7 @@ def is_flickering_flame(
     prev_frame: np.ndarray | None,
     curr_frame: np.ndarray,
     bbox: dict[str, float],
-    min_flicker_diff: float = 3.5,
+    min_flicker_diff: float = 2.5,
 ) -> bool:
     """
     Rejects static warm bulbs / street lights by requiring temporal pixel variation
@@ -100,7 +203,95 @@ def is_flickering_flame(
     return mean_abs_diff >= min_flicker_diff
 
 
-async def grab_rgb_frame(rtsp_url: str, width: int = 320, height: int = 180) -> np.ndarray | None:
+class _CameraGrabber:
+    def __init__(self, rtsp_url: str) -> None:
+        import threading
+
+        self.rtsp_url = rtsp_url
+        self._lock = threading.Lock()
+        self._latest_bgr: np.ndarray | None = None
+        self._failed = False
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not cap.isOpened():
+            cap.release()
+            self._failed = True
+            return
+        try:
+            while not self._stopped:
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    self._failed = True
+                    break
+                with self._lock:
+                    self._latest_bgr = bgr
+        finally:
+            cap.release()
+
+    def get_latest(self) -> tuple[bool, np.ndarray | None]:
+        with self._lock:
+            return self._failed, self._latest_bgr
+
+    def stop(self) -> None:
+        self._stopped = True
+
+
+class PersistentStreamReader:
+    """Maintains a background frame-draining RTSP reader per camera for zero-lag inference."""
+
+    def __init__(self, retry_cooldown_sec: float = 5.0) -> None:
+        self._grabbers: dict[str, _CameraGrabber] = {}
+        self._retry_after: dict[str, float] = {}
+        self.retry_cooldown_sec = retry_cooldown_sec
+
+    def in_cooldown(self, camera_id: str) -> bool:
+        return time.monotonic() < self._retry_after.get(camera_id, 0.0)
+
+    def read_rgb(self, camera_id: str, rtsp_url: str, width: int = 640, height: int = 360) -> np.ndarray | None:
+        if self.in_cooldown(camera_id):
+            return None
+
+        grabber = self._grabbers.get(camera_id)
+        if grabber is None or grabber.rtsp_url != rtsp_url:
+            if grabber is not None:
+                grabber.stop()
+            grabber = _CameraGrabber(rtsp_url)
+            self._grabbers[camera_id] = grabber
+
+        failed, bgr = grabber.get_latest()
+        if failed:
+            grabber.stop()
+            self._grabbers.pop(camera_id, None)
+            self._retry_after[camera_id] = time.monotonic() + self.retry_cooldown_sec
+            logger.info(
+                "Stream offline/unavailable for camera %s (%s); retrying in %.0fs",
+                camera_id,
+                rtsp_url,
+                self.retry_cooldown_sec,
+            )
+            return None
+
+        if bgr is None:
+            return None
+
+        self._retry_after.pop(camera_id, None)
+        resized = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+
+    def close_all(self) -> None:
+        for grabber in self._grabbers.values():
+            grabber.stop()
+        self._grabbers.clear()
+        self._retry_after.clear()
+
+
+async def grab_rgb_frame(rtsp_url: str, width: int = 640, height: int = 360) -> np.ndarray | None:
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -141,7 +332,6 @@ async def grab_rgb_frame(rtsp_url: str, width: int = 320, height: int = 180) -> 
 
 def annotate_snapshot_file(raw_path: Path, annotated_path: Path, detections: list[dict]) -> str:
     try:
-        import cv2
         img = cv2.imread(str(raw_path))
         if img is None:
             return str(raw_path)
@@ -154,52 +344,46 @@ def annotate_snapshot_file(raw_path: Path, annotated_path: Path, detections: lis
             y1 = max(0, int(bbox["y1"] * h))
             x2 = min(w - 1, int(bbox["x2"] * w))
             y2 = min(h - 1, int(bbox["y2"] * h))
-            color = (59, 68, 239) if "fire" in str(det.get("label", "")).lower() else (24, 185, 245)
+            risk_level = str(det.get("riskLevel", "")).upper()
+            severity = str(det.get("severity", "")).upper()
+            if risk_level == "LOW_FLAME" or severity in ("LOW", "MEDIUM"):
+                color = (94, 197, 34)  # Emerald green (BGR) for small/normal flame
+            elif "fire" in str(det.get("label", "")).lower() or severity in ("HIGH", "CRITICAL"):
+                color = (68, 68, 239)  # Red (BGR) for danger fire
+            else:
+                color = (24, 185, 245)  # Amber (BGR) for smoke/other
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            label_text = f"#{idx} {det.get('label', 'object')} {det.get('confidence', 0):.2f}"
-            (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            status_tag = "DANGER" if color == (68, 68, 239) else "SMALL"
+            label_text = f"#{idx} {det.get('label', 'object')} {det.get('confidence', 0):.2f} {status_tag}"
+            (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
             cv2.rectangle(img, (x1, max(0, y1 - th - 8)), (x1 + tw + 10, y1), color, -1)
-            cv2.putText(img, label_text, (x1 + 5, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(
+                img,
+                label_text,
+                (x1 + 5, max(12, y1 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
         cv2.imwrite(str(annotated_path), img)
         return str(annotated_path) if annotated_path.exists() else str(raw_path)
     except Exception:
         return str(raw_path)
 
 
-async def capture_jpeg_snapshot(
-    rtsp_url: str,
+def save_rgb_snapshot(
+    frame_rgb: np.ndarray,
     camera_id: str,
     detections: list[dict] | None = None,
 ) -> tuple[str | None, str | None]:
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    raw_path = SNAPSHOT_DIR / f"{camera_id}_{ts}.jpg"
-    annotated_path = SNAPSHOT_DIR / f"{camera_id}_{ts}_annotated.jpg"
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-rtsp_transport",
-        "tcp",
-        "-analyzeduration",
-        "500000",
-        "-probesize",
-        "500000",
-        "-i",
-        rtsp_url,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-        str(raw_path),
-    ]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        raw_path = SNAPSHOT_DIR / f"{camera_id}_{ts}.jpg"
+        annotated_path = SNAPSHOT_DIR / f"{camera_id}_{ts}_annotated.jpg"
+        bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        cv2.imwrite(str(raw_path), bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if not raw_path.exists():
             return None, None
         ann = annotate_snapshot_file(raw_path, annotated_path, detections or [])
@@ -208,29 +392,151 @@ async def capture_jpeg_snapshot(
         return None, None
 
 
+class _ZoneIntrusionMonitor:
+    """Detects foreground motion/object occupancy inside configured polygon zones."""
+
+    def __init__(self) -> None:
+        self._bg_sub: dict[str, cv2.BackgroundSubtractorMOG2] = {}
+        self._warmup: dict[str, int] = {}
+        self._hits: dict[tuple[str, str], int] = {}
+        self._entered_at: dict[tuple[str, str], float] = {}
+
+    def evaluate(
+        self,
+        camera_id: str,
+        frame_rgb: np.ndarray,
+        zones: list[dict],
+    ) -> list[dict]:
+        if not zones or frame_rgb.size == 0:
+            return []
+
+        sub = self._bg_sub.get(camera_id)
+        if sub is None:
+            sub = cv2.createBackgroundSubtractorMOG2(
+                history=120, varThreshold=36, detectShadows=False
+            )
+            self._bg_sub[camera_id] = sub
+            self._warmup[camera_id] = 0
+
+        bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        fg = sub.apply(bgr)
+        self._warmup[camera_id] = self._warmup.get(camera_id, 0) + 1
+        if self._warmup[camera_id] < 5:
+            return []
+
+        kernel = np.ones((5, 5), np.uint8)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
+        fg = cv2.dilate(fg, kernel, iterations=1)
+
+        h, w = frame_rgb.shape[:2]
+        now = time.monotonic()
+        alerts: list[dict] = []
+
+        for idx, z in enumerate(zones):
+            pts = z.get("polygonJson") or z.get("polygon") or z.get("points") or []
+            if len(pts) < 3:
+                continue
+            zone_id = str(z.get("id") or z.get("name") or f"zone-{idx}")
+            zone_name = str(z.get("name") or f"Zone {idx + 1}")
+            zone_type = str(z.get("zoneType") or "RESTRICTED").upper()
+            min_overlap = float(z.get("minOverlapPct", 25))
+            max_dur = float(z.get("maxDurationSec", 0))
+
+            poly_px = np.array(
+                [[int(float(p["x"]) * w), int(float(p["y"]) * h)] for p in pts],
+                dtype=np.int32,
+            )
+            zone_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(zone_mask, [poly_px], 255)
+            zone_area = float(np.count_nonzero(zone_mask))
+            if zone_area <= 0:
+                continue
+
+            overlap_mask = (fg > 0) & (zone_mask > 0)
+            overlap_pixels = float(np.count_nonzero(overlap_mask))
+            overlap_pct = (overlap_pixels / zone_area) * 100.0
+            threshold_pct = max(4.0, min_overlap * 0.35)
+            zkey = (camera_id, zone_id)
+
+            if overlap_pct >= threshold_pct:
+                hits = self._hits.get(zkey, 0) + 1
+                self._hits[zkey] = hits
+                if hits < 2:
+                    continue
+                entered = self._entered_at.setdefault(zkey, now)
+                elapsed = now - entered
+                immediate = zone_type in ("RESTRICTED", "EMERGENCY_EXIT", "INTRUSION") or max_dur <= 10
+                is_danger = bool(immediate or elapsed >= max_dur)
+                overlap_u8 = (overlap_mask.astype(np.uint8)) * 255
+                contours, _ = cv2.findContours(overlap_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    best_c = max(contours, key=cv2.contourArea)
+                    cx, cy, cw, ch = cv2.boundingRect(best_c)
+                    bbox = {
+                        "x1": round(float(cx) / w, 4),
+                        "y1": round(float(cy) / h, 4),
+                        "x2": round(float(cx + cw) / w, 4),
+                        "y2": round(float(cy + ch) / h, 4),
+                    }
+                else:
+                    ys, xs = np.where(overlap_mask)
+                    bbox = {
+                        "x1": round(float(xs.min()) / w, 4),
+                        "y1": round(float(ys.min()) / h, 4),
+                        "x2": round(float(xs.max() + 1) / w, 4),
+                        "y2": round(float(ys.max() + 1) / h, 4),
+                    }
+                conf = min(0.98, round(0.70 + min(0.28, overlap_pct / 100.0), 3))
+                alerts.append(
+                    {
+                        "zoneId": zone_id,
+                        "zoneName": zone_name,
+                        "zoneType": zone_type,
+                        "isDanger": is_danger,
+                        "confidence": conf,
+                        "overlapPct": round(overlap_pct, 1),
+                        "elapsedSec": round(elapsed, 1),
+                        "bbox": bbox,
+                    }
+                )
+            else:
+                self._hits[zkey] = 0
+                self._entered_at.pop(zkey, None)
+
+        return alerts
+
+
 class StreamMonitorWorker:
     """
-    Production-grade RTSP monitor with:
-    1. Temporal flicker check (rejects static warm night bulbs)
-    2. Multi-frame confirmation (requires 2+ consecutive flickering hits)
-    3. 60-second periodic snapshot & alert interval while fire remains active
+    Polls active cameras, reads continuous RTSP frames via PersistentStreamReader,
+    runs YOLO ONNX Fire/Smoke (when weights exist) or sensitive chromaticity+halo+flicker
+    detection, plus live polygon zone intrusion/YellowGuard monitoring.
     """
 
     def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 3) -> None:
         self.alert_interval_sec = alert_interval_sec
         self.required_hits = required_hits
         self._last_alert_at: dict[tuple[str, str], float] = {}
-        self._prev_frame: dict[str, np.ndarray] = {}
         self._consecutive_hits: dict[tuple[str, str], int] = {}
+        self._prev_frame: dict[str, np.ndarray] = {}
+        self._last_label: dict[str, str] = {}
         self._running = False
+        self._reader = PersistentStreamReader()
+        self._yolo = YoloOnnxFireDetector(settings.fire_onnx_path)
+        self._zone_monitor = _ZoneIntrusionMonitor()
 
     def evaluate_frame_with_temporal_gate(
-        self,
-        camera_id: str,
-        frame: np.ndarray,
-        confidence_threshold: float,
+        self, camera_id: str, frame: np.ndarray, confidence_threshold: float
     ) -> tuple[bool, float, dict[str, float] | None]:
-        detected, confidence, bbox = detect_fire_in_rgb(frame, confidence_threshold)
+        if self._yolo.available:
+            detected, confidence, bbox, label = self._yolo.detect(frame, confidence_threshold)
+            used_yolo = True
+        else:
+            detected, confidence, bbox = detect_fire_in_rgb(frame, confidence_threshold)
+            label = "fire"
+            used_yolo = False
+
+        self._last_label[camera_id] = label
         prev = self._prev_frame.get(camera_id)
         self._prev_frame[camera_id] = frame
 
@@ -239,7 +545,7 @@ class StreamMonitorWorker:
             self._consecutive_hits[key] = 0
             return False, 0.0, None
 
-        if not is_flickering_flame(prev, frame, bbox):
+        if not used_yolo and not is_flickering_flame(prev, frame, bbox):
             # Static light source (e.g. warm night bulb) -> reset hits
             self._consecutive_hits[key] = 0
             return False, confidence, None
@@ -253,7 +559,7 @@ class StreamMonitorWorker:
 
     async def run_forever(self) -> None:
         self._running = True
-        worker_key = os.getenv("SUPER_ADMIN_SECRET", "cameriq_super_admin_dev_key")
+        worker_key = _load_super_admin_secret()
         headers = {"x-super-admin-key": worker_key}
 
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -264,26 +570,52 @@ class StreamMonitorWorker:
                         streams = resp.json()
                         for cam in streams:
                             await self._process_camera(client, headers, cam)
+                    elif resp.status_code in (401, 403):
+                        logger.warning("AI Worker auth rejected (%s) — check SUPER_ADMIN_SECRET", resp.status_code)
                 except Exception as exc:
                     logger.debug("Stream monitor poll error: %s", exc)
 
                 any_candidate = any(v > 0 for v in self._consecutive_hits.values())
-                await asyncio.sleep(0.35 if any_candidate else 1.5)
+                await asyncio.sleep(0.25 if any_candidate else 0.75)
 
     def stop(self) -> None:
         self._running = False
+        self._reader.close_all()
 
     async def _process_camera(self, client: httpx.AsyncClient, headers: dict[str, str], cam: dict) -> None:
         camera_id: str = cam["cameraId"]
         organization_id: str = cam["organizationId"]
         rtsp_url: str = cam["rtspUrl"]
         configs: list[dict] = cam.get("configs", [])
+        monitoring_zones: list[dict] = list(cam.get("monitoringZones") or [])
 
+        # Also include any detectionZones drawn directly in Camera AI Config
+        config_zones: list[dict] = []
+        for cfg in configs:
+            for z in cfg.get("detectionZones") or []:
+                if isinstance(z, dict) and len(z.get("points") or []) >= 3:
+                    config_zones.append(
+                        {
+                            "id": f"{cfg.get('modelSlug', 'cfg')}:{z.get('name', 'zone')}",
+                            "name": z.get("name", "Detection Zone"),
+                            "zoneType": "RESTRICTED",
+                            "minOverlapPct": 20,
+                            "maxDurationSec": 0,
+                            "points": z["points"],
+                        }
+                    )
+
+        all_zones = monitoring_zones + config_zones
         fire_cfg = next((c for c in configs if c.get("modelSlug") == "fire-detector-v1"), None)
-        if not fire_cfg:
+        if not fire_cfg and not all_zones:
             return
 
-        frame = await grab_rgb_frame(rtsp_url)
+        if self._reader.in_cooldown(camera_id):
+            return
+
+        frame = await asyncio.to_thread(self._reader.read_rgb, camera_id, rtsp_url)
+        if frame is None and not self._reader.in_cooldown(camera_id):
+            frame = await grab_rgb_frame(rtsp_url)
         if frame is None:
             return
 
@@ -292,13 +624,34 @@ class StreamMonitorWorker:
             logger.info("Skipping AI on obstructed/blank camera %s", camera_id)
             return
 
+        if fire_cfg:
+            await self._run_fire_check(client, headers, camera_id, organization_id, fire_cfg, frame)
+
+        if all_zones and configs:
+            zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
+            await self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
+
+    async def _run_fire_check(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        camera_id: str,
+        organization_id: str,
+        fire_cfg: dict,
+        frame: np.ndarray,
+    ) -> None:
         confirmed, confidence, bbox = self.evaluate_frame_with_temporal_gate(
             camera_id, frame, float(fire_cfg.get("confidenceThreshold", 0.45))
         )
         if not confirmed:
             return
 
-        severity = classify_severity(confidence, shadow_mode=settings.shadow_mode)
+        area_ratio = (
+            max(0.0, (bbox["x2"] - bbox["x1"]) * (bbox["y2"] - bbox["y1"]))
+            if bbox
+            else None
+        )
+        severity = classify_severity(confidence, shadow_mode=settings.shadow_mode, area_ratio=area_ratio)
         if severity is None:
             return
 
@@ -309,30 +662,37 @@ class StreamMonitorWorker:
             return
 
         self._last_alert_at[key] = now
+        label = self._last_label.get(camera_id, "fire")
+        risk_level = "LOW_FLAME" if severity in ("LOW", "MEDIUM") else "DANGER"
         detections = (
             [
                 {
-                    "label": "fire",
+                    "label": label,
                     "modelSlug": "fire-detector-v1",
                     "confidence": confidence,
+                    "severity": severity,
+                    "riskLevel": risk_level,
                     "bbox": bbox,
                 }
             ]
             if bbox
             else []
         )
-        raw_snap, annotated_snap = await capture_jpeg_snapshot(rtsp_url, camera_id, detections)
+        raw_snap, annotated_snap = await asyncio.to_thread(
+            save_rgb_snapshot, frame, camera_id, detections
+        )
 
         payload = {
             "organizationId": organization_id,
             "cameraId": camera_id,
             "modelId": fire_cfg["modelId"],
-            "eventType": "fire_detected",
+            "eventType": "fire_detected" if label == "fire" else "smoke_detected",
             "severity": severity,
             "confidence": confidence,
             "occurredAt": datetime.now(timezone.utc).isoformat(),
             "metadata": {
-                "source": "rtsp_stream_monitor",
+                "source": "yolo_onnx" if self._yolo.available else "continuous_rtsp_rgb",
+                "riskLevel": risk_level,
                 "intervalSec": self.alert_interval_sec,
                 "temporalConfirmed": True,
                 "detections": detections,
@@ -345,4 +705,90 @@ class StreamMonitorWorker:
         }
 
         await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
-        logger.warning("FIRE CONFIRMED on camera %s (conf=%.2f, snapshot=%s)", camera_id, confidence, annotated_snap)
+        logger.warning(
+            "FIRE CONFIRMED on camera %s (label=%s, severity=%s, risk=%s, conf=%.2f, snapshot=%s)",
+            camera_id,
+            label,
+            severity,
+            risk_level,
+            confidence,
+            annotated_snap,
+        )
+
+    async def _run_zone_check(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        camera_id: str,
+        organization_id: str,
+        model_id: str,
+        zones: list[dict],
+        frame: np.ndarray,
+    ) -> None:
+        zone_alerts = self._zone_monitor.evaluate(camera_id, frame, zones)
+        if not zone_alerts:
+            return
+
+        now = time.monotonic()
+        for alert in zone_alerts:
+            is_danger = bool(alert.get("isDanger", True))
+            key = (camera_id, f"zone:{alert['zoneId']}:{'danger' if is_danger else 'watch'}")
+            cooldown = self.alert_interval_sec if is_danger else 8.0
+            last_ts = self._last_alert_at.get(key)
+            if last_ts is not None and (now - last_ts) < cooldown:
+                continue
+
+            self._last_alert_at[key] = now
+            severity = "LOW" if settings.shadow_mode else ("HIGH" if is_danger else "MEDIUM")
+            risk_level = "DANGER" if is_danger else "LOW_FLAME"
+            detections = [
+                {
+                    "label": f"{alert['zoneName']} ({alert['zoneType']})",
+                    "modelSlug": "yellow-guard-v1",
+                    "confidence": alert["confidence"],
+                    "severity": severity,
+                    "riskLevel": risk_level,
+                    "bbox": alert["bbox"],
+                }
+            ]
+            raw_snap, annotated_snap = await asyncio.to_thread(
+                save_rgb_snapshot, frame, camera_id, detections
+            )
+            event_type = (
+                "zone_intrusion"
+                if alert["zoneType"] in ("RESTRICTED", "EMERGENCY_EXIT", "INTRUSION")
+                else "yellow_line_obstruction"
+            )
+            payload = {
+                "organizationId": organization_id,
+                "cameraId": camera_id,
+                "modelId": model_id,
+                "eventType": event_type,
+                "severity": severity,
+                "confidence": alert["confidence"],
+                "occurredAt": datetime.now(timezone.utc).isoformat(),
+                "metadata": {
+                    "source": "zone_intrusion_monitor",
+                    "zoneName": alert["zoneName"],
+                    "zoneType": alert["zoneType"],
+                    "overlapPct": alert["overlapPct"],
+                    "elapsedSec": alert["elapsedSec"],
+                    "riskLevel": risk_level,
+                    "detections": detections,
+                },
+                **(
+                    {"snapshotKeyRaw": raw_snap, "snapshotKeyAnnotated": annotated_snap}
+                    if raw_snap and annotated_snap
+                    else {}
+                ),
+            }
+            await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
+            logger.warning(
+                "ZONE ALERT on camera %s (zone=%s, risk=%s, overlap=%.1f%%, elapsed=%.1fs, snapshot=%s)",
+                camera_id,
+                alert["zoneName"],
+                risk_level,
+                alert["overlapPct"],
+                alert["elapsedSec"],
+                annotated_snap,
+            )

@@ -8,7 +8,14 @@ export interface DetectionOverlayBox {
   label: string;
   modelSlug?: string;
   confidence: number;
+  severity?: string;
+  riskLevel?: string;
   bbox: { x1: number; y1: number; x2: number; y2: number };
+}
+
+export interface LiveZonePolygon {
+  name: string;
+  points: { x: number; y: number }[];
 }
 
 interface HlsPlayerProps {
@@ -16,11 +23,17 @@ interface HlsPlayerProps {
   webrtcSrc?: string | null;
   cameraName: string;
   detections?: DetectionOverlayBox[];
+  zones?: LiveZonePolygon[];
+  controls?: boolean;
 }
 
-function getBoxColor(label: string, modelSlug?: string): string {
-  const key = `${label} ${modelSlug ?? ''}`.toLowerCase();
-  if (key.includes('fire') || key.includes('smoke')) return '#ef4444';
+function getBoxColor(det: DetectionOverlayBox): string {
+  const risk = (det.riskLevel ?? '').toUpperCase();
+  const sev = (det.severity ?? '').toUpperCase();
+  if (risk === 'LOW_FLAME' || sev === 'LOW' || sev === 'MEDIUM') return '#22c55e';
+  const key = `${det.label} ${det.modelSlug ?? ''}`.toLowerCase();
+  if (key.includes('fire') || key.includes('smoke') || sev === 'HIGH' || sev === 'CRITICAL')
+    return '#ef4444';
   if (key.includes('person') || key.includes('fall')) return '#10b981';
   if (key.includes('car') || key.includes('truck') || key.includes('vehicle') || key.includes('plate'))
     return '#3b82f6';
@@ -28,10 +41,24 @@ function getBoxColor(label: string, modelSlug?: string): string {
   return '#a855f7';
 }
 
-export function HlsPlayer({ src, webrtcSrc, cameraName, detections = [] }: HlsPlayerProps) {
+export function HlsPlayer({
+  src,
+  webrtcSrc,
+  cameraName,
+  detections = [],
+  zones = [],
+  controls = true,
+}: HlsPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [status, setStatus] = useState<'loading' | 'playing' | 'error'>('loading');
   const [transport, setTransport] = useState<'webrtc' | 'hls' | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  useEffect(() => {
+    if (status !== 'error') return;
+    const timer = setTimeout(() => setRetryTick((t) => t + 1), 4000);
+    return () => clearTimeout(timer);
+  }, [status]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -91,6 +118,7 @@ export function HlsPlayer({ src, webrtcSrc, cameraName, detections = [] }: HlsPl
         startHlsFallback();
         return;
       }
+      let webrtcWatchdog: ReturnType<typeof setTimeout> | null = null;
       try {
         pc = new RTCPeerConnection();
         pc.addTransceiver('video', { direction: 'recvonly' });
@@ -100,8 +128,15 @@ export function HlsPlayer({ src, webrtcSrc, cameraName, detections = [] }: HlsPl
           if (cancelled) return;
           if (video.srcObject !== evt.streams[0]) {
             video.srcObject = evt.streams[0];
-            setTransport('webrtc');
-            setStatus('playing');
+            video.onloadeddata = () => {
+              if (cancelled) return;
+              if (webrtcWatchdog) {
+                clearTimeout(webrtcWatchdog);
+                webrtcWatchdog = null;
+              }
+              setTransport('webrtc');
+              setStatus('playing');
+            };
             video.play().catch(() => undefined);
           }
         };
@@ -119,9 +154,22 @@ export function HlsPlayer({ src, webrtcSrc, cameraName, detections = [] }: HlsPl
         const answerSdp = await res.text();
         if (cancelled) return;
         await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+        // If WebRTC UDP media port (8189) is blocked and no video frames arrive within 2s, fall back to HLS
+        webrtcWatchdog = setTimeout(() => {
+          if (cancelled) return;
+          if (video.videoWidth === 0 || video.readyState < 2) {
+            pc?.close();
+            pc = null;
+            video.srcObject = null;
+            startHlsFallback();
+          }
+        }, 2000);
       } catch {
+        if (webrtcWatchdog) clearTimeout(webrtcWatchdog);
         pc?.close();
         pc = null;
+        video.srcObject = null;
         startHlsFallback();
       }
     };
@@ -134,62 +182,105 @@ export function HlsPlayer({ src, webrtcSrc, cameraName, detections = [] }: HlsPl
       pc?.close();
       hls?.destroy();
     };
-  }, [src, webrtcSrc]);
+  }, [src, webrtcSrc, retryTick]);
+
+  const hasDanger = detections.some(
+    (d) =>
+      (d.riskLevel ?? '').toUpperCase() === 'DANGER' ||
+      (d.severity ?? '').toUpperCase() === 'HIGH' ||
+      (d.severity ?? '').toUpperCase() === 'CRITICAL',
+  );
+  const hasFire = detections.some((d) => {
+    const k = `${d.label} ${d.modelSlug ?? ''}`.toLowerCase();
+    return k.includes('fire') || k.includes('smoke');
+  });
 
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-black">
       <video
         ref={videoRef}
+        autoPlay
         muted
         playsInline
-        controls
+        controls={controls}
         aria-label={`Live stream for ${cameraName}`}
-        className="h-full w-full object-cover"
+        className="h-full w-full object-fill"
       />
 
-      {detections.length > 0 && (
-        <svg
-          viewBox="0 0 100 100"
-          preserveAspectRatio="none"
-          className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-        >
-          {detections.map((det, idx) => {
-            const color = getBoxColor(det.label, det.modelSlug);
-            const x = det.bbox.x1 * 100;
-            const y = det.bbox.y1 * 100;
-            const w = Math.max(2, (det.bbox.x2 - det.bbox.x1) * 100);
-            const h = Math.max(2, (det.bbox.y2 - det.bbox.y1) * 100);
-            return (
-              <g key={idx}>
-                <rect
-                  x={x}
-                  y={y}
-                  width={w}
-                  height={h}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth="0.7"
+      {(zones.length > 0 || detections.length > 0) && (
+        <>
+          {detections.length > 0 && (
+            <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
+              {hasDanger ? (
+                <span className="rounded bg-red-600/95 px-3 py-1 text-[11px] font-bold tracking-wide text-white shadow-lg">
+                  {hasFire ? 'DANGER: FIRE DETECTED' : 'DANGER: ZONE INTRUSION DETECTED'}
+                </span>
+              ) : (
+                <span className="rounded bg-emerald-600/90 px-3 py-1 text-[11px] font-semibold tracking-wide text-white shadow">
+                  {hasFire ? 'SMALL FLAME · MONITORING' : 'ZONE OBSTRUCTION · MONITORING'}
+                </span>
+              )}
+            </div>
+          )}
+          <svg
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+          >
+            {zones.map((z, idx) => {
+              const pts = z.points.map((p) => `${p.x * 100},${p.y * 100}`).join(' ');
+              const zColor = hasDanger ? '#ef4444' : '#22c55e';
+              return (
+                <polygon
+                  key={`live-zone-${idx}`}
+                  points={pts}
+                  fill={hasDanger ? 'rgba(239, 68, 68, 0.16)' : 'rgba(34, 197, 94, 0.10)'}
+                  stroke={zColor}
+                  strokeWidth="0.65"
                 />
-                <rect
-                  x={x}
-                  y={Math.max(0, y - 4.5)}
-                  width={Math.min(45, Math.max(18, det.label.length * 2.5 + 8))}
-                  height="4.5"
-                  fill={color}
-                />
-                <text
-                  x={x + 0.8}
-                  y={Math.max(3.2, y - 1.2)}
-                  fill="#ffffff"
-                  fontSize="2.8"
-                  fontWeight="bold"
-                >
-                  {det.label.toUpperCase()} {(det.confidence * 100).toFixed(0)}%
-                </text>
-              </g>
-            );
-          })}
-        </svg>
+              );
+            })}
+            {detections.map((det, idx) => {
+              const color = getBoxColor(det);
+              const isDanger = color === '#ef4444';
+              const tag = isDanger ? 'DANGER' : 'MONITORING';
+              const x = det.bbox.x1 * 100;
+              const y = det.bbox.y1 * 100;
+              const w = Math.max(2, (det.bbox.x2 - det.bbox.x1) * 100);
+              const h = Math.max(2, (det.bbox.y2 - det.bbox.y1) * 100);
+              const labelStr = `#${idx + 1} ${det.label.toUpperCase()} ${(det.confidence * 100).toFixed(0)}% ${tag}`;
+              return (
+                <g key={idx}>
+                  <rect
+                    x={x}
+                    y={y}
+                    width={w}
+                    height={h}
+                    fill={isDanger ? 'rgba(239, 68, 68, 0.16)' : 'rgba(34, 197, 94, 0.10)'}
+                    stroke={color}
+                    strokeWidth="0.7"
+                  />
+                  <rect
+                    x={x}
+                    y={Math.max(0, y - 4.5)}
+                    width={Math.min(60, Math.max(22, labelStr.length * 1.9 + 4))}
+                    height="4.5"
+                    fill={color}
+                  />
+                  <text
+                    x={x + 0.8}
+                    y={Math.max(3.2, y - 1.2)}
+                    fill="#ffffff"
+                    fontSize="2.5"
+                    fontWeight="bold"
+                  >
+                    {labelStr}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </>
       )}
 
       {transport && status === 'playing' && (

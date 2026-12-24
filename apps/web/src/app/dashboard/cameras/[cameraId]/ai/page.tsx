@@ -160,13 +160,40 @@ export default function CameraAiConfigPage({
             </div>
 
             <ZoneCanvas
+              cameraId={cameraId}
               detectionZones={activeEntry.config.detectionZones ?? []}
               exclusionZones={activeEntry.config.exclusionZones ?? []}
               onChangeDetectionZones={(zones) => {
-                activeEntry.config.detectionZones = zones;
+                queryClient.setQueryData<CameraAiResponse>(
+                  ['camera-ai-config', cameraId],
+                  (old) =>
+                    old
+                      ? {
+                          ...old,
+                          models: old.models.map((m) =>
+                            m.model.id === activeEntry.model.id
+                              ? { ...m, config: { ...m.config, detectionZones: zones } }
+                              : m,
+                          ),
+                        }
+                      : old,
+                );
               }}
               onChangeExclusionZones={(zones) => {
-                activeEntry.config.exclusionZones = zones;
+                queryClient.setQueryData<CameraAiResponse>(
+                  ['camera-ai-config', cameraId],
+                  (old) =>
+                    old
+                      ? {
+                          ...old,
+                          models: old.models.map((m) =>
+                            m.model.id === activeEntry.model.id
+                              ? { ...m, config: { ...m.config, exclusionZones: zones } }
+                              : m,
+                          ),
+                        }
+                      : old,
+                );
               }}
             />
           </div>

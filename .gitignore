@@ -28,4 +28,5 @@ minio_data/
 pg_data/
 qdrant_data/
 snapshots/
+services/ai-engine/snapshots/
 .pytest_cache/

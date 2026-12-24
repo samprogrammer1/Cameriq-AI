@@ -1,6 +1,8 @@
 'use client';
 
-import { useState, MouseEvent } from 'react';
+import { useEffect, useState, MouseEvent } from 'react';
+import { HlsPlayer } from '@/components/hls-player';
+import { apiFetch } from '@/lib/api-client';
 
 export interface ZonePoint {
   x: number;
@@ -12,21 +14,52 @@ export interface PolygonZone {
   points: ZonePoint[];
 }
 
+interface StreamTokenResponse {
+  hlsUrl: string;
+  webrtcUrl: string;
+}
+
 interface ZoneCanvasProps {
+  cameraId?: string;
   detectionZones: PolygonZone[];
   exclusionZones: PolygonZone[];
+  savedZones?: PolygonZone[];
   onChangeDetectionZones: (zones: PolygonZone[]) => void;
   onChangeExclusionZones: (zones: PolygonZone[]) => void;
 }
 
 export function ZoneCanvas({
+  cameraId,
   detectionZones,
   exclusionZones,
+  savedZones = [],
   onChangeDetectionZones,
   onChangeExclusionZones,
 }: ZoneCanvasProps) {
   const [mode, setMode] = useState<'detection' | 'exclusion'>('detection');
   const [draftPoints, setDraftPoints] = useState<ZonePoint[]>([]);
+  const [urls, setUrls] = useState<{ hls: string | null; webrtc: string | null }>({
+    hls: null,
+    webrtc: null,
+  });
+
+  useEffect(() => {
+    if (!cameraId) {
+      setUrls({ hls: null, webrtc: null });
+      return;
+    }
+    let active = true;
+    apiFetch<StreamTokenResponse>(`/cameras/${cameraId}/stream-token`, { method: 'POST' })
+      .then((res) => {
+        if (active) setUrls({ hls: res.hlsUrl, webrtc: res.webrtcUrl });
+      })
+      .catch(() => {
+        if (active) setUrls({ hls: null, webrtc: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, [cameraId]);
 
   const handleSvgClick = (e: MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -105,22 +138,42 @@ export function ZoneCanvas({
       </div>
 
       <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-[var(--border)] bg-slate-950">
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-600">
-          Click on the camera preview area to place polygon vertices (min 3 points)
-        </div>
+        {cameraId ? (
+          <div className="pointer-events-none absolute inset-0">
+            <HlsPlayer
+              src={urls.hls}
+              webrtcSrc={urls.webrtc}
+              cameraName="Zone Preview"
+              controls={false}
+            />
+          </div>
+        ) : (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-500">
+            Select a camera to view live feed and mark polygon vertices (min 3 points)
+          </div>
+        )}
         <svg
           viewBox="0 0 100 100"
           preserveAspectRatio="none"
           onClick={handleSvgClick}
-          className="relative z-10 h-full w-full cursor-crosshair"
+          className="relative z-30 h-full w-full cursor-crosshair"
         >
+          {savedZones.map((z, idx) => (
+            <polygon
+              key={`saved-${idx}`}
+              points={toSvgPoints(z.points)}
+              fill="rgba(250, 204, 21, 0.22)"
+              stroke="#facc15"
+              strokeWidth="0.7"
+            />
+          ))}
           {detectionZones.map((z, idx) => (
             <polygon
               key={`det-${idx}`}
               points={toSvgPoints(z.points)}
               fill="rgba(16, 185, 129, 0.25)"
               stroke="#10b981"
-              strokeWidth="0.6"
+              strokeWidth="0.7"
             />
           ))}
           {exclusionZones.map((z, idx) => (
@@ -129,17 +182,30 @@ export function ZoneCanvas({
               points={toSvgPoints(z.points)}
               fill="rgba(239, 68, 68, 0.25)"
               stroke="#ef4444"
-              strokeWidth="0.6"
+              strokeWidth="0.7"
             />
           ))}
           {draftPoints.length > 0 && (
-            <polyline
-              points={toSvgPoints(draftPoints)}
-              fill="none"
-              stroke={mode === 'detection' ? '#34d399' : '#f87171'}
-              strokeWidth="0.7"
-              strokeDasharray="1.5 1"
-            />
+            <>
+              <polyline
+                points={toSvgPoints(draftPoints)}
+                fill="none"
+                stroke={mode === 'detection' ? '#34d399' : '#f87171'}
+                strokeWidth="0.8"
+                strokeDasharray="1.5 1"
+              />
+              {draftPoints.map((pt, i) => (
+                <circle
+                  key={`pt-${i}`}
+                  cx={pt.x * 100}
+                  cy={pt.y * 100}
+                  r="1.3"
+                  fill={mode === 'detection' ? '#34d399' : '#f87171'}
+                  stroke="#0f172a"
+                  strokeWidth="0.4"
+                />
+              ))}
+            </>
           )}
         </svg>
       </div>

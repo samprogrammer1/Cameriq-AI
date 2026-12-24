@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { Lock } from 'lucide-react';
 import { AlarmListener } from '@/components/alarm-listener';
+import { PersistentLiveMonitor } from '@/components/persistent-live-monitor';
 import { AppHeader } from '@/components/tailadmin/AppHeader';
 import { AppSidebar, NAV_GROUPS } from '@/components/tailadmin/AppSidebar';
 import { apiFetch } from '@/lib/api-client';
@@ -65,6 +66,13 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
     requiredActions.some((act) => userActions.includes(act));
 
   const isPageAllowed = pageAllowedByOrg && pageAllowedByRole;
+  const liveRequiredActions = REQUIRED_ACTIONS_BY_PAGE.get('live');
+  const isLiveAllowed =
+    (!allowedPages || allowedPages.includes('live')) &&
+    (!userActions ||
+      !liveRequiredActions ||
+      liveRequiredActions.length === 0 ||
+      liveRequiredActions.some((act) => userActions.includes(act)));
 
   return (
     <div className="flex min-h-screen bg-[var(--bg)]">
@@ -85,6 +93,9 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
         />
         <main className="mx-auto w-full max-w-screen-2xl flex-1 p-4 md:p-6">
           <AlarmListener />
+          {!entitlementsLoading && isLiveAllowed && (
+            <PersistentLiveMonitor active={pathname === '/dashboard/live'} />
+          )}
           {entitlementsLoading ? (
             <div className="flex h-64 items-center justify-center text-sm text-[var(--muted)]">
               Loading permissions...

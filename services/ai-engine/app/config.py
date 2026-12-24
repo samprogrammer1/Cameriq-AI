@@ -1,3 +1,4 @@
+from pathlib import Path
 from pydantic_settings import BaseSettings
 
 
@@ -8,8 +9,14 @@ class Settings(BaseSettings):
     shadow_mode: bool = False
     redis_url: str = "redis://localhost:6379/0"
     api_base_url: str = "http://localhost:4000/api/v1"
+    fire_onnx_path: str = str(Path(__file__).resolve().parents[2] / "weights" / "fire_smoke_yolov8n.onnx")
+    alert_interval_sec: float = 60.0
 
-    model_config = {"env_prefix": "AI_"}
+    model_config = {
+        "env_prefix": "AI_",
+        "env_file": str(Path(__file__).resolve().parents[3] / ".env"),
+        "extra": "ignore",
+    }
 
 
 settings = Settings()

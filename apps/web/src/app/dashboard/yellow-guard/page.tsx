@@ -13,12 +13,15 @@ interface CameraItem {
 
 interface MonitoringZoneItem {
   id: string;
+  cameraId?: string;
   name: string;
   zoneType: string;
   minOverlapPct: number;
   maxDurationSec: number;
   occlusionGraceSec: number;
   targetClasses: string[];
+  polygon?: { x: number; y: number }[];
+  polygonJson?: { x: number; y: number }[];
   camera: { name: string };
 }
 
@@ -30,6 +33,7 @@ export default function YellowGuardPage() {
   const [minOverlapPct, setMinOverlapPct] = useState(30);
   const [maxDurationSec, setMaxDurationSec] = useState(300);
   const [drawnZones, setDrawnZones] = useState<PolygonZone[]>([]);
+  const [exclusionZones, setExclusionZones] = useState<PolygonZone[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const { data: cameras = [] } = useQuery({
@@ -42,6 +46,8 @@ export default function YellowGuardPage() {
     queryFn: () => apiFetch<MonitoringZoneItem[]>('/fireguard/yellow-zones'),
   });
 
+  const activePolygon = drawnZones[0]?.points ?? exclusionZones[0]?.points;
+
   const createMutation = useMutation({
     mutationFn: () =>
       apiFetch('/fireguard/yellow-zones', {
@@ -52,18 +58,13 @@ export default function YellowGuardPage() {
           zoneType,
           minOverlapPct: Number(minOverlapPct),
           maxDurationSec: Number(maxDurationSec),
-          polygon:
-            drawnZones[0]?.points ?? [
-              { x: 0.1, y: 0.5 },
-              { x: 0.9, y: 0.5 },
-              { x: 0.9, y: 0.95 },
-              { x: 0.1, y: 0.95 },
-            ],
+          polygon: activePolygon,
         }),
       }),
     onSuccess: () => {
       setName('');
       setDrawnZones([]);
+      setExclusionZones([]);
       setFeedback('YellowGuard monitoring zone created.');
       queryClient.invalidateQueries({ queryKey: ['yellow-zones'] });
     },
@@ -148,18 +149,40 @@ export default function YellowGuardPage() {
           </div>
           <div>
             <p className="mb-1.5 text-xs text-[var(--muted)]">
-              Draw Monitoring Polygon (optional; defaults to lower floor area):
+              Click on the live camera feed to mark the yellow line / road polygon (min 3 points):
             </p>
             <ZoneCanvas
+              cameraId={cameraId || cameras[0]?.id}
               detectionZones={drawnZones}
-              exclusionZones={[]}
+              exclusionZones={exclusionZones}
+              savedZones={zones
+                .filter((z) => {
+                  const pts = z.polygonJson ?? z.polygon;
+                  return (
+                    (!z.cameraId || z.cameraId === (cameraId || cameras[0]?.id)) &&
+                    Array.isArray(pts) &&
+                    pts.length >= 3
+                  );
+                })
+                .map((z) => ({ name: z.name, points: (z.polygonJson ?? z.polygon)! }))}
               onChangeDetectionZones={setDrawnZones}
-              onChangeExclusionZones={() => undefined}
+              onChangeExclusionZones={setExclusionZones}
             />
           </div>
+          {(!activePolygon || activePolygon.length < 3) && (
+            <p className="text-[11px] text-amber-400">
+              Mark at least 3 points on the video and click &ldquo;Finish Polygon&rdquo; before saving.
+            </p>
+          )}
           <button
             onClick={() => createMutation.mutate()}
-            disabled={!name.trim() || cameras.length === 0 || createMutation.isPending}
+            disabled={
+              !name.trim() ||
+              cameras.length === 0 ||
+              !activePolygon ||
+              activePolygon.length < 3 ||
+              createMutation.isPending
+            }
             className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
           >
             <Plus className="h-4 w-4" />
