@@ -1,0 +1,15 @@
+# Cameriq AI — Custom Fire & Smoke Dataset Configuration
+# Organize your dataset as:
+#   datasets/fire_smoke/
+#     images/train/  (include positive fire/smoke frames + hard-negative night bulbs/glare frames with empty .txt labels)
+#     images/val/    (held-out CCTV validation frames)
+#     labels/train/
+#     labels/val/
+
+path: ./datasets/fire_smoke
+train: images/train
+val: images/val
+
+names:
+  0: fire
+  1: smoke

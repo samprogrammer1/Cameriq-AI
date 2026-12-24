@@ -1,0 +1,21 @@
+logLevel: info
+rtsp: yes
+rtspAddress: :8554
+rtmp: yes
+rtmpAddress: :1935
+hls: yes
+hlsAddress: :8888
+hlsVariant: fmp4
+hlsSegmentDuration: 1s
+hlsSegmentCount: 3
+hlsAllowOrigin: '*'
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigin: '*'
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: yes
+api: yes
+apiAddress: :9997
+
+paths:
+  all_others:

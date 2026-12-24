@@ -1,0 +1,222 @@
+'use client';
+
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { FlameKindling, Plus } from 'lucide-react';
+import { apiFetch, ApiError } from '@/lib/api-client';
+
+interface SiteItem {
+  id: string;
+  name: string;
+}
+
+interface CameraItem {
+  id: string;
+  name: string;
+}
+
+interface ExtinguisherResponse {
+  summary: {
+    registered: number;
+    visible: number;
+    visibilityBlocked: number;
+    missing: number;
+    camerasUnavailable: number;
+    visualLimitationNote: string;
+  };
+  stations: Array<{
+    id: string;
+    stationCode: string;
+    locationLabel: string | null;
+    currentStatus: string;
+    missingThresholdSec: number;
+    sensitivity: string;
+    camera: { name: string; streamStatus: string };
+    site: { name: string };
+  }>;
+}
+
+export default function ExtinguishersPage() {
+  const queryClient = useQueryClient();
+  const [stationCode, setStationCode] = useState('');
+  const [locationLabel, setLocationLabel] = useState('');
+  const [siteId, setSiteId] = useState('');
+  const [cameraId, setCameraId] = useState('');
+  const [missingThresholdSec, setMissingThresholdSec] = useState(120);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const { data: sites = [] } = useQuery({
+    queryKey: ['org-sites'],
+    queryFn: () => apiFetch<SiteItem[]>('/org/sites'),
+  });
+
+  const { data: cameras = [] } = useQuery({
+    queryKey: ['cameras'],
+    queryFn: () => apiFetch<CameraItem[]>('/cameras'),
+  });
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['extinguisher-stations'],
+    queryFn: () => apiFetch<ExtinguisherResponse>('/fireguard/extinguishers'),
+  });
+
+  const createMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/fireguard/extinguishers', {
+        method: 'POST',
+        body: JSON.stringify({
+          siteId: siteId || sites[0]?.id,
+          cameraId: cameraId || cameras[0]?.id,
+          stationCode,
+          locationLabel: locationLabel || undefined,
+          stationBbox: { x1: 0.4, y1: 0.3, x2: 0.48, y2: 0.55 },
+          missingThresholdSec: Number(missingThresholdSec),
+        }),
+      }),
+    onSuccess: () => {
+      setStationCode('');
+      setLocationLabel('');
+      setFeedback('Extinguisher station registered.');
+      queryClient.invalidateQueries({ queryKey: ['extinguisher-stations'] });
+    },
+    onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to register station'),
+  });
+
+  const summary = data?.summary;
+  const stations = data?.stations ?? [];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">
+          ExtinguisherGuard AI — Presence, Visibility &amp; Access
+        </h1>
+        <p className="text-sm text-[var(--muted)]">
+          Digital inventory monitoring fire extinguisher visual availability and clearance zones
+        </p>
+      </div>
+
+      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-300">
+        {summary?.visualLimitationNote ??
+          'CCTV verifies visual presence, visibility, and front clearance only—not internal pressure, charge, or safety seal integrity.'}
+      </div>
+
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+        {[
+          { label: 'Registered', value: summary?.registered ?? 0 },
+          { label: 'Currently Visible', value: summary?.visible ?? 0 },
+          { label: 'Visibility Blocked', value: summary?.visibilityBlocked ?? 0 },
+          { label: 'Missing', value: summary?.missing ?? 0 },
+          { label: 'Cameras Unavailable', value: summary?.camerasUnavailable ?? 0 },
+        ].map((c) => (
+          <div
+            key={c.label}
+            className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+          >
+            <p className="text-xs uppercase text-[var(--muted)]">{c.label}</p>
+            <p className="mt-1 text-2xl font-semibold tabular-nums">{c.value}</p>
+          </div>
+        ))}
+      </div>
+
+      {feedback && (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm">
+          {feedback}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+          <h2 className="font-medium">Register Extinguisher Station</h2>
+          <input
+            value={stationCode}
+            onChange={(e) => setStationCode(e.target.value)}
+            placeholder="Station ID (e.g. FE-001)"
+            className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm uppercase"
+          />
+          <input
+            value={locationLabel}
+            onChange={(e) => setLocationLabel(e.target.value)}
+            placeholder="Location (e.g. Main Hall Pillar 4)"
+            className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
+          />
+          <select
+            value={siteId || sites[0]?.id || ''}
+            onChange={(e) => setSiteId(e.target.value)}
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+          >
+            {sites.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={cameraId || cameras[0]?.id || ''}
+            onChange={(e) => setCameraId(e.target.value)}
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+          >
+            {cameras.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <div>
+            <label className="mb-1 block text-xs text-[var(--muted)]">Missing Threshold (sec)</label>
+            <input
+              type="number"
+              min={10}
+              value={missingThresholdSec}
+              onChange={(e) => setMissingThresholdSec(Number(e.target.value))}
+              className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
+            />
+          </div>
+          <button
+            onClick={() => createMutation.mutate()}
+            disabled={!stationCode.trim() || cameras.length === 0 || createMutation.isPending}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
+          >
+            <Plus className="h-4 w-4" />
+            Register Station
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 lg:col-span-2">
+          <h2 className="mb-4 flex items-center gap-2 font-medium">
+            <FlameKindling className="h-4 w-4 text-red-400" />
+            Digital Extinguisher Inventory
+          </h2>
+          {isLoading ? (
+            <div className="text-sm text-[var(--muted)]">Loading inventory...</div>
+          ) : stations.length === 0 ? (
+            <div className="py-10 text-center text-sm text-[var(--muted)]">
+              No fire extinguisher stations registered yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border)]">
+              {stations.map((st) => (
+                <div key={st.id} className="flex items-center justify-between py-3 text-sm">
+                  <div>
+                    <p className="font-mono font-medium">
+                      {st.stationCode}{' '}
+                      <span className="font-sans text-xs text-[var(--muted)]">
+                        {st.locationLabel ?? ''}
+                      </span>
+                    </p>
+                    <p className="text-xs text-[var(--muted)]">
+                      {st.site?.name} · {st.camera?.name} · Missing alert: {st.missingThresholdSec}s
+                    </p>
+                  </div>
+                  <span className="rounded bg-[var(--border)] px-2.5 py-0.5 text-xs font-medium">
+                    {st.currentStatus}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
