@@ -9,7 +9,8 @@ class Settings(BaseSettings):
     shadow_mode: bool = False
     redis_url: str = "redis://localhost:6379/0"
     api_base_url: str = "http://localhost:4000/api/v1"
-    fire_onnx_path: str = str(Path(__file__).resolve().parents[2] / "weights" / "fire_smoke_yolov8n.onnx")
+    fire_onnx_path: str = str(Path(__file__).resolve().parents[1] / "weights" / "fire_smoke_yolov8n.onnx")
+    yolo_coco_path: str = str(Path(__file__).resolve().parents[1] / "weights" / "yolov8n.onnx")
     alert_interval_sec: float = 60.0
 
     model_config = {

@@ -24,18 +24,45 @@ import {
   UpdateEventStatusDto,
   WorkerIngestDetectionDto,
 } from './events.dto';
+import { EventsGateway } from './events.gateway';
 import { EventsService } from './events.service';
 
 @ApiTags('Events')
 @Controller('events')
 export class EventsController {
-  constructor(private readonly eventsService: EventsService) {}
+  constructor(
+    private readonly eventsService: EventsService,
+    private readonly eventsGateway: EventsGateway,
+  ) {}
 
   @Post('worker-ingest')
   @UseGuards(SuperAdminGuard)
   @ApiOperation({ summary: 'Internal AI Worker endpoint: ingest verified detection event' })
   workerIngest(@Body() dto: WorkerIngestDetectionDto) {
     return this.eventsService.ingestDetection(dto.organizationId, dto);
+  }
+
+  @Post('worker-live-boxes')
+  @UseGuards(SuperAdminGuard)
+  @ApiOperation({ summary: 'Internal AI Worker endpoint: broadcast live tracking boxes over WebSocket' })
+  async workerLiveBoxes(
+    @Body()
+    body: {
+      organizationId: string;
+      cameraId: string;
+      detections: Array<Record<string, unknown>>;
+    },
+  ) {
+    await this.eventsGateway.emitEventToAuthorizedClients(
+      'live.detections',
+      body.organizationId,
+      body.cameraId,
+      {
+        cameraId: body.cameraId,
+        detections: body.detections ?? [],
+      },
+    );
+    return { ok: true };
   }
 
   @Get('false-positives')

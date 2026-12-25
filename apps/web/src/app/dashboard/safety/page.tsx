@@ -2,6 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { HardHat } from 'lucide-react';
+import { CameraLivePreview } from '@/components/camera-live-preview';
 import { apiFetch } from '@/lib/api-client';
 
 interface EventItem {
@@ -31,6 +32,8 @@ export default function WorkerSafetyPage() {
           PPE compliance (helmet, vest, gloves, glasses), fall detection, and restricted machinery zones
         </p>
       </div>
+
+      <CameraLivePreview title="Live Worker Safety & PPE Camera Feed" />
 
       <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-300">
         Operational Notice: PPE and precision manufacturing defect detection require calibrated camera

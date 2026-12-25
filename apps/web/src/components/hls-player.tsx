@@ -15,6 +15,7 @@ export interface DetectionOverlayBox {
 
 export interface LiveZonePolygon {
   name: string;
+  zoneType?: string;
   points: { x: number; y: number }[];
 }
 
@@ -30,13 +31,13 @@ interface HlsPlayerProps {
 function getBoxColor(det: DetectionOverlayBox): string {
   const risk = (det.riskLevel ?? '').toUpperCase();
   const sev = (det.severity ?? '').toUpperCase();
-  if (risk === 'LOW_FLAME' || sev === 'LOW' || sev === 'MEDIUM') return '#22c55e';
   const key = `${det.label} ${det.modelSlug ?? ''}`.toLowerCase();
+  if (key.includes('car') || key.includes('truck') || key.includes('vehicle') || key.includes('plate'))
+    return '#3b82f6';
+  if (risk === 'LOW_FLAME' || sev === 'LOW' || sev === 'MEDIUM') return '#22c55e';
   if (key.includes('fire') || key.includes('smoke') || sev === 'HIGH' || sev === 'CRITICAL')
     return '#ef4444';
   if (key.includes('person') || key.includes('fall')) return '#10b981';
-  if (key.includes('car') || key.includes('truck') || key.includes('vehicle') || key.includes('plate'))
-    return '#3b82f6';
   if (key.includes('ppe') || key.includes('helmet') || key.includes('vest')) return '#f59e0b';
   return '#a855f7';
 }
@@ -194,6 +195,10 @@ export function HlsPlayer({
     const k = `${d.label} ${d.modelSlug ?? ''}`.toLowerCase();
     return k.includes('fire') || k.includes('smoke');
   });
+  const hasZoneAlert = detections.some((d) =>
+    (d.modelSlug ?? '').toLowerCase().includes('yellow-guard'),
+  );
+  const showBanner = hasDanger || hasFire || hasZoneAlert;
 
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-black">
@@ -209,7 +214,7 @@ export function HlsPlayer({
 
       {(zones.length > 0 || detections.length > 0) && (
         <>
-          {detections.length > 0 && (
+          {showBanner && (
             <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
               {hasDanger ? (
                 <span className="rounded bg-red-600/95 px-3 py-1 text-[11px] font-bold tracking-wide text-white shadow-lg">
@@ -229,12 +234,19 @@ export function HlsPlayer({
           >
             {zones.map((z, idx) => {
               const pts = z.points.map((p) => `${p.x * 100},${p.y * 100}`).join(' ');
-              const zColor = hasDanger ? '#ef4444' : '#22c55e';
+              const zType = (z.zoneType ?? '').toUpperCase();
+              const isRedZone =
+                hasDanger ||
+                zType === 'RESTRICTED' ||
+                zType === 'EMERGENCY_EXIT' ||
+                zType === 'NO_STORAGE' ||
+                z.name.toLowerCase().includes('red');
+              const zColor = isRedZone ? '#ef4444' : '#22c55e';
               return (
                 <polygon
                   key={`live-zone-${idx}`}
                   points={pts}
-                  fill={hasDanger ? 'rgba(239, 68, 68, 0.16)' : 'rgba(34, 197, 94, 0.10)'}
+                  fill={isRedZone ? 'rgba(239, 68, 68, 0.16)' : 'rgba(34, 197, 94, 0.10)'}
                   stroke={zColor}
                   strokeWidth="0.65"
                 />
@@ -243,12 +255,12 @@ export function HlsPlayer({
             {detections.map((det, idx) => {
               const color = getBoxColor(det);
               const isDanger = color === '#ef4444';
-              const tag = isDanger ? 'DANGER' : 'MONITORING';
+              const tag = det.riskLevel ? (isDanger ? ' DANGER' : ' MONITORING') : '';
               const x = det.bbox.x1 * 100;
               const y = det.bbox.y1 * 100;
               const w = Math.max(2, (det.bbox.x2 - det.bbox.x1) * 100);
               const h = Math.max(2, (det.bbox.y2 - det.bbox.y1) * 100);
-              const labelStr = `#${idx + 1} ${det.label.toUpperCase()} ${(det.confidence * 100).toFixed(0)}% ${tag}`;
+              const labelStr = `#${idx + 1} ${det.label.toUpperCase()} ${(det.confidence * 100).toFixed(0)}%${tag}`;
               return (
                 <g key={idx}>
                   <rect

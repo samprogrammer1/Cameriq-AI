@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Car, Plus } from 'lucide-react';
+import { CameraLivePreview } from '@/components/camera-live-preview';
 import { apiFetch } from '@/lib/api-client';
 
 interface VehicleAnalytics {
@@ -99,6 +100,8 @@ export default function VehiclesPage() {
           </div>
         ))}
       </div>
+
+      <CameraLivePreview title="Live Vehicle & ANPR Camera Feed" />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="space-y-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">

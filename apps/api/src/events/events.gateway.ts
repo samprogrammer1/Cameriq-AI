@@ -52,12 +52,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   async emitEventToAuthorizedClients(
-    eventName: 'event.created' | 'event.updated',
+    eventName: 'event.created' | 'event.updated' | 'live.detections',
     organizationId: string,
     cameraId: string,
     payload: Record<string, unknown>,
   ): Promise<void> {
     if (!this.server) return;
+    const requiredAction =
+      eventName === 'live.detections' ? PermissionAction.VIEW_LIVE : PermissionAction.VIEW_EVENTS;
     const sockets = await this.server.in(`org:${organizationId}`).fetchSockets();
     for (const sock of sockets) {
       const user = sock.data.user as JwtUserPayload | undefined;
@@ -66,7 +68,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect {
         userId: user.sub,
         organizationId,
         cameraId,
-        action: PermissionAction.VIEW_EVENTS,
+        action: requiredAction,
       });
       if (allowed) {
         sock.emit(eventName, payload);

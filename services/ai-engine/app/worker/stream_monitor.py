@@ -96,7 +96,7 @@ class YoloOnnxFireDetector:
         return self.session is not None and self.input_name is not None
 
     def detect(
-        self, frame_rgb: np.ndarray, confidence_threshold: float
+        self, frame_rgb: np.ndarray, confidence_threshold: float, allow_smoke: bool = False
     ) -> tuple[bool, float, dict[str, float] | None, str]:
         if not self.available or frame_rgb.size == 0:
             return False, 0.0, None, "fire"
@@ -113,9 +113,17 @@ class YoloOnnxFireDetector:
 
         boxes_xywh = preds[:, :4]
         class_scores = preds[:, 4:]
-        best_classes = class_scores.argmax(axis=1)
-        best_scores = class_scores.max(axis=1)
-        mask = best_scores >= max(0.35, confidence_threshold)
+        if not allow_smoke:
+            # Fire Detection only -> use class 0 (fire), ignore smoke class 1
+            best_classes = np.zeros(preds.shape[0], dtype=np.int64)
+            best_scores = class_scores[:, 0]
+            thresh = max(0.45, confidence_threshold)
+        else:
+            best_classes = class_scores.argmax(axis=1)
+            best_scores = class_scores.max(axis=1)
+            thresh = max(0.45, confidence_threshold)
+
+        mask = best_scores >= thresh
         if not np.any(mask):
             return False, 0.0, None, "fire"
 
@@ -123,6 +131,9 @@ class YoloOnnxFireDetector:
         conf = float(best_scores[idx])
         cls_id = int(best_classes[idx])
         label = self.class_names.get(cls_id, "fire")
+        if label == "smoke" and conf < max(0.70, confidence_threshold):
+            return False, 0.0, None, "fire"
+
         cx, cy, bw, bh = boxes_xywh[idx]
         x1 = max(0.0, min(1.0, float((cx - bw / 2.0) / self.input_w)))
         y1 = max(0.0, min(1.0, float((cy - bh / 2.0) / self.input_h)))
@@ -137,6 +148,111 @@ class YoloOnnxFireDetector:
             "x2": round(x2, 4),
             "y2": round(y2, 4),
         }, label
+
+
+class YoloOnnxCocoDetector:
+    """YOLOv8n COCO ONNX detector for Person (class 0) and Vehicle (classes 2,3,5,7)."""
+
+    COCO_LABELS = {0: "person", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+
+    def __init__(self, model_path: str) -> None:
+        self.session = None
+        self.input_name: str | None = None
+        self.input_h: int = 640
+        self.input_w: int = 640
+        path = Path(model_path)
+        if path.exists():
+            try:
+                import onnxruntime as ort
+
+                self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                inp = self.session.get_inputs()[0]
+                self.input_name = inp.name
+                if len(inp.shape) == 4:
+                    if isinstance(inp.shape[2], int) and inp.shape[2] > 0:
+                        self.input_h = int(inp.shape[2])
+                    if isinstance(inp.shape[3], int) and inp.shape[3] > 0:
+                        self.input_w = int(inp.shape[3])
+                logger.info(
+                    "Loaded YOLOv8n COCO ONNX model from %s (input=%dx%d)",
+                    path,
+                    self.input_w,
+                    self.input_h,
+                )
+            except Exception as exc:
+                logger.warning("Failed to load COCO ONNX model %s: %s", path, exc)
+
+    @property
+    def available(self) -> bool:
+        return self.session is not None and self.input_name is not None
+
+    def detect_classes(
+        self,
+        frame_rgb: np.ndarray,
+        target_class_ids: set[int],
+        confidence_threshold: float = 0.45,
+        max_boxes: int = 5,
+    ) -> list[dict]:
+        if not self.available or frame_rgb.size == 0 or not target_class_ids:
+            return []
+
+        resized = cv2.resize(frame_rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
+        blob = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+        outputs = self.session.run(None, {self.input_name: blob})  # type: ignore[union-attr]
+        preds = np.squeeze(outputs[0])
+        if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
+            preds = preds.T  # (8400, 84)
+
+        if preds.ndim != 2 or preds.shape[1] < 5:
+            return []
+
+        boxes_xywh = preds[:, :4]
+        class_scores = preds[:, 4:]
+        best_classes = class_scores.argmax(axis=1)
+        best_scores = class_scores.max(axis=1)
+
+        # Close-up webcam upper-body typically scores 0.35-0.75 on COCO YOLOv8n
+        thresh = 0.28 if 0 in target_class_ids else max(0.35, confidence_threshold)
+        cls_mask = np.isin(best_classes, list(target_class_ids)) & (best_scores >= thresh)
+        indices = np.where(cls_mask)[0]
+
+        results: list[dict] = []
+        if len(indices) > 0:
+            nms_boxes: list[list[int]] = []
+            nms_scores: list[float] = []
+            nms_meta: list[tuple[int, float, dict[str, float]]] = []
+            for idx in indices:
+                cx, cy, bw, bh = boxes_xywh[idx]
+                x1 = max(0.0, min(1.0, float((cx - bw / 2.0) / self.input_w)))
+                y1 = max(0.0, min(1.0, float((cy - bh / 2.0) / self.input_h)))
+                x2 = max(0.0, min(1.0, float((cx + bw / 2.0) / self.input_w)))
+                y2 = max(0.0, min(1.0, float((cy + bh / 2.0) / self.input_h)))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                score = float(best_scores[idx])
+                cls_id = int(best_classes[idx])
+                nms_boxes.append([int(x1 * 1000), int(y1 * 1000), int((x2 - x1) * 1000), int((y2 - y1) * 1000)])
+                nms_scores.append(score)
+                nms_meta.append((
+                    cls_id,
+                    round(min(0.99, score), 3),
+                    {"x1": round(x1, 4), "y1": round(y1, 4), "x2": round(x2, 4), "y2": round(y2, 4)},
+                ))
+
+            if nms_boxes:
+                keep = cv2.dnn.NMSBoxes(nms_boxes, nms_scores, thresh, 0.45)
+                if len(keep) > 0:
+                    for k in np.array(keep).flatten()[:max_boxes]:
+                        cls_id, conf, bbox = nms_meta[int(k)]
+                        results.append(
+                            {
+                                "label": self.COCO_LABELS.get(cls_id, "object"),
+                                "confidence": conf,
+                                "bbox": bbox,
+                            }
+                        )
+
+        return results
 
 
 def detect_fire_in_rgb(
@@ -392,6 +508,18 @@ def save_rgb_snapshot(
         return None, None
 
 
+def _prune_old_snapshots(max_files: int = 200, max_age_sec: float = 7 * 86400) -> None:
+    """Keep disk usage bounded by removing snapshots older than 7 days or beyond max_files."""
+    try:
+        files = sorted(SNAPSHOT_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        cutoff = time.time() - max_age_sec
+        for idx, p in enumerate(files):
+            if idx >= max_files or p.stat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 class _ZoneIntrusionMonitor:
     """Detects foreground motion/object occupancy inside configured polygon zones."""
 
@@ -465,7 +593,11 @@ class _ZoneIntrusionMonitor:
                     continue
                 entered = self._entered_at.setdefault(zkey, now)
                 elapsed = now - entered
-                immediate = zone_type in ("RESTRICTED", "EMERGENCY_EXIT", "INTRUSION") or max_dur <= 10
+                is_red_zone = (
+                    zone_type in ("RESTRICTED", "EMERGENCY_EXIT", "NO_STORAGE", "INTRUSION")
+                    or "red" in zone_name.lower()
+                )
+                immediate = is_red_zone or max_dur <= 10
                 is_danger = bool(immediate or elapsed >= max_dur)
                 overlap_u8 = (overlap_mask.astype(np.uint8)) * 255
                 contours, _ = cv2.findContours(overlap_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -523,15 +655,27 @@ class StreamMonitorWorker:
         self._running = False
         self._reader = PersistentStreamReader()
         self._yolo = YoloOnnxFireDetector(settings.fire_onnx_path)
+        self._coco = YoloOnnxCocoDetector(settings.yolo_coco_path)
         self._zone_monitor = _ZoneIntrusionMonitor()
 
     def evaluate_frame_with_temporal_gate(
-        self, camera_id: str, frame: np.ndarray, confidence_threshold: float
+        self,
+        camera_id: str,
+        frame: np.ndarray,
+        confidence_threshold: float,
+        allow_smoke: bool = False,
     ) -> tuple[bool, float, dict[str, float] | None]:
+        detected = False
+        confidence = 0.0
+        bbox = None
+        label = "fire"
+        used_yolo = False
         if self._yolo.available:
-            detected, confidence, bbox, label = self._yolo.detect(frame, confidence_threshold)
-            used_yolo = True
-        else:
+            detected, confidence, bbox, label = self._yolo.detect(
+                frame, confidence_threshold, allow_smoke=allow_smoke
+            )
+            used_yolo = detected
+        if not detected:
             detected, confidence, bbox = detect_fire_in_rgb(frame, confidence_threshold)
             label = "fire"
             used_yolo = False
@@ -607,7 +751,9 @@ class StreamMonitorWorker:
 
         all_zones = monitoring_zones + config_zones
         fire_cfg = next((c for c in configs if c.get("modelSlug") == "fire-detector-v1"), None)
-        if not fire_cfg and not all_zones:
+        person_cfg = next((c for c in configs if c.get("modelSlug") == "person-detector-v1"), None)
+        vehicle_cfg = next((c for c in configs if c.get("modelSlug") == "vehicle-detector-v1"), None)
+        if not fire_cfg and not all_zones and not person_cfg and not vehicle_cfg:
             return
 
         if self._reader.in_cooldown(camera_id):
@@ -625,11 +771,24 @@ class StreamMonitorWorker:
             return
 
         if fire_cfg:
-            await self._run_fire_check(client, headers, camera_id, organization_id, fire_cfg, frame)
+            smoke_enabled = any(c.get("modelSlug") == "smoke-detector-v1" for c in configs)
+            await self._run_fire_check(
+                client, headers, camera_id, organization_id, fire_cfg, frame, allow_smoke=smoke_enabled
+            )
 
         if all_zones and configs:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
             await self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
+
+        if person_cfg and self._coco.available:
+            await self._run_coco_check(
+                client, headers, camera_id, organization_id, person_cfg, {0}, frame
+            )
+
+        if vehicle_cfg and self._coco.available:
+            await self._run_coco_check(
+                client, headers, camera_id, organization_id, vehicle_cfg, {2, 3, 5, 7}, frame
+            )
 
     async def _run_fire_check(
         self,
@@ -639,9 +798,13 @@ class StreamMonitorWorker:
         organization_id: str,
         fire_cfg: dict,
         frame: np.ndarray,
+        allow_smoke: bool = False,
     ) -> None:
         confirmed, confidence, bbox = self.evaluate_frame_with_temporal_gate(
-            camera_id, frame, float(fire_cfg.get("confidenceThreshold", 0.45))
+            camera_id,
+            frame,
+            float(fire_cfg.get("confidenceThreshold", 0.45)),
+            allow_smoke=allow_smoke,
         )
         if not confirmed:
             return
@@ -732,13 +895,6 @@ class StreamMonitorWorker:
         now = time.monotonic()
         for alert in zone_alerts:
             is_danger = bool(alert.get("isDanger", True))
-            key = (camera_id, f"zone:{alert['zoneId']}:{'danger' if is_danger else 'watch'}")
-            cooldown = self.alert_interval_sec if is_danger else 8.0
-            last_ts = self._last_alert_at.get(key)
-            if last_ts is not None and (now - last_ts) < cooldown:
-                continue
-
-            self._last_alert_at[key] = now
             severity = "LOW" if settings.shadow_mode else ("HIGH" if is_danger else "MEDIUM")
             risk_level = "DANGER" if is_danger else "LOW_FLAME"
             detections = [
@@ -751,12 +907,34 @@ class StreamMonitorWorker:
                     "bbox": alert["bbox"],
                 }
             ]
+
+            # Green/yellow pass-through: live box only, zero snapshot & zero DB/siren spam
+            if not is_danger:
+                await client.post(
+                    f"{settings.api_base_url}/events/worker-live-boxes",
+                    headers=headers,
+                    json={
+                        "organizationId": organization_id,
+                        "cameraId": camera_id,
+                        "detections": detections,
+                    },
+                )
+                continue
+
+            key = (camera_id, f"zone:{alert['zoneId']}:danger")
+            last_ts = self._last_alert_at.get(key)
+            if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
+                continue
+
+            self._last_alert_at[key] = now
             raw_snap, annotated_snap = await asyncio.to_thread(
                 save_rgb_snapshot, frame, camera_id, detections
             )
+            await asyncio.to_thread(_prune_old_snapshots)
             event_type = (
                 "zone_intrusion"
                 if alert["zoneType"] in ("RESTRICTED", "EMERGENCY_EXIT", "INTRUSION")
+                or "red" in str(alert["zoneName"]).lower()
                 else "yellow_line_obstruction"
             )
             payload = {
@@ -792,3 +970,39 @@ class StreamMonitorWorker:
                 alert["elapsedSec"],
                 annotated_snap,
             )
+
+    async def _run_coco_check(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        camera_id: str,
+        organization_id: str,
+        cfg: dict,
+        class_ids: set[int],
+        frame: np.ndarray,
+    ) -> None:
+        """Stream live Person/Vehicle bounding boxes over WebSocket without saving snapshots or DB rows."""
+        model_slug = str(cfg.get("modelSlug", "person-detector-v1"))
+        threshold = float(cfg.get("confidenceThreshold", 0.45))
+        hits = await asyncio.to_thread(self._coco.detect_classes, frame, class_ids, threshold)
+
+        detections = [
+            {
+                "label": h["label"],
+                "modelSlug": model_slug,
+                "confidence": h["confidence"],
+                "severity": "LOW",
+                "bbox": h["bbox"],
+            }
+            for h in hits
+        ]
+
+        await client.post(
+            f"{settings.api_base_url}/events/worker-live-boxes",
+            headers=headers,
+            json={
+                "organizationId": organization_id,
+                "cameraId": camera_id,
+                "detections": detections,
+            },
+        )

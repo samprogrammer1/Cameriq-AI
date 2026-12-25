@@ -2,24 +2,35 @@
 
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Eye, EyeOff } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { DetectionOverlayBox, HlsPlayer, LiveZonePolygon } from '@/components/hls-player';
 import { apiFetch } from '@/lib/api-client';
 import { useAuthStore } from '@/stores/auth-store';
+
+interface CameraAiModelRef {
+  model: { slug: string; name: string };
+}
 
 interface CameraItem {
   id: string;
   name: string;
   streamStatus: string;
   site: { name: string };
+  aiConfigs?: CameraAiModelRef[];
 }
 
 interface YellowZoneItem {
   id: string;
   cameraId: string;
   name: string;
+  zoneType?: string;
   polygonJson?: { x: number; y: number }[];
   polygon?: { x: number; y: number }[];
+}
+
+interface EntitlementsResponse {
+  enabledModels?: Array<{ slug: string; name: string }>;
 }
 
 interface StreamTokenResponse {
@@ -30,19 +41,33 @@ interface StreamTokenResponse {
 
 const WS_BASE = process.env.NEXT_PUBLIC_WS_URL ?? 'http://localhost:4000';
 
+const MODEL_LEGEND_INFO: Record<string, { label: string; dotClass: string }> = {
+  'fire-detector-v1': { label: 'Fire (Small=Green, Danger=Red)', dotClass: 'bg-red-500' },
+  'smoke-detector-v1': { label: 'Smoke=Red', dotClass: 'bg-red-400' },
+  'yellow-guard-v1': { label: 'YellowGuard (Clear=Green, Danger=Red)', dotClass: 'bg-amber-400' },
+  'extinguisher-guard-v1': { label: 'ExtinguisherGuard', dotClass: 'bg-orange-400' },
+  'person-detector-v1': { label: 'Person=Green', dotClass: 'bg-emerald-500' },
+  'vehicle-detector-v1': { label: 'Vehicle=Blue', dotClass: 'bg-blue-500' },
+  'anpr-v1': { label: 'ANPR=Blue', dotClass: 'bg-sky-500' },
+  'ppe-detector-v1': { label: 'PPE=Amber', dotClass: 'bg-amber-500' },
+};
+
 function CameraStreamCard({
   camera,
   detections,
   zones,
+  permittedSlugs,
 }: {
   camera: CameraItem;
   detections: DetectionOverlayBox[];
   zones: LiveZonePolygon[];
+  permittedSlugs: Set<string> | null;
 }) {
   const [urls, setUrls] = useState<{ hls: string | null; webrtc: string | null }>({
     hls: null,
     webrtc: null,
   });
+  const [showBoxes, setShowBoxes] = useState(true);
 
   useEffect(() => {
     let active = true;
@@ -57,7 +82,6 @@ function CameraStreamCard({
     };
 
     fetchToken();
-    // Refresh stream token periodically so background streams never expire
     const refreshTimer = setInterval(fetchToken, 8 * 60 * 1000);
     return () => {
       active = false;
@@ -65,29 +89,71 @@ function CameraStreamCard({
     };
   }, [camera.id]);
 
+  const activeModels = (camera.aiConfigs ?? [])
+    .map((c) => c.model)
+    .filter((m) => !permittedSlugs || permittedSlugs.has(m.slug));
+
+  const visibleDetections = showBoxes
+    ? detections.filter(
+        (d) => !permittedSlugs || !d.modelSlug || permittedSlugs.has(d.modelSlug),
+      )
+    : [];
+  const visibleZones = showBoxes ? zones : [];
+
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
       <HlsPlayer
         src={urls.hls}
         webrtcSrc={urls.webrtc}
         cameraName={camera.name}
-        detections={detections}
-        zones={zones}
+        detections={visibleDetections}
+        zones={visibleZones}
       />
-      <div className="flex items-center justify-between px-4 py-3">
-        <div>
-          <p className="text-sm font-medium">{camera.name}</p>
-          <p className="text-xs text-[var(--muted)]">{camera.site?.name}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          {detections.length > 0 && (
-            <span className="rounded-full bg-red-500/20 px-2 py-0.5 text-[10px] font-medium text-red-400">
-              {detections.length} AI box
+      <div className="space-y-2.5 px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-medium">{camera.name}</p>
+            <p className="text-xs text-[var(--muted)]">{camera.site?.name}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowBoxes((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                showBoxes
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border)] bg-transparent text-[var(--muted)]'
+              }`}
+              title="Toggle AI bounding boxes and zones on this camera"
+            >
+              {showBoxes ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+              {showBoxes ? 'AI Boxes ON' : 'AI Boxes OFF'}
+            </button>
+            {visibleDetections.length > 0 && (
+              <span className="rounded-full bg-red-500/20 px-2 py-0.5 text-[10px] font-medium text-red-400">
+                {visibleDetections.length} AI box
+              </span>
+            )}
+            <span className="rounded-full bg-[var(--border)] px-2 py-0.5 text-xs">
+              {camera.streamStatus}
             </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border)] pt-2">
+          <span className="text-[11px] text-[var(--muted)]">Active AI:</span>
+          {activeModels.length === 0 ? (
+            <span className="text-[11px] text-[var(--muted)]">None enabled</span>
+          ) : (
+            activeModels.map((m) => (
+              <span
+                key={m.slug}
+                className="rounded-md bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)] border border-[var(--border)]"
+              >
+                {m.name}
+              </span>
+            ))
           )}
-          <span className="rounded-full bg-[var(--border)] px-2 py-0.5 text-xs">
-            {camera.streamStatus}
-          </span>
         </div>
       </div>
     </div>
@@ -97,6 +163,15 @@ function CameraStreamCard({
 export function PersistentLiveMonitor({ active }: { active: boolean }) {
   const accessToken = useAuthStore((s) => s.accessToken);
   const [boxesByCamera, setBoxesByCamera] = useState<Record<string, DetectionOverlayBox[]>>({});
+  const [liveBoxesByCamera, setLiveBoxesByCamera] = useState<
+    Record<string, DetectionOverlayBox[]>
+  >({});
+
+  const { data: entitlements } = useQuery({
+    queryKey: ['org-entitlements'],
+    enabled: Boolean(accessToken),
+    queryFn: () => apiFetch<EntitlementsResponse>('/org/entitlements'),
+  });
 
   const { data: cameras = [], isLoading } = useQuery({
     queryKey: ['cameras'],
@@ -117,10 +192,20 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
     });
 
     socket.on(
+      'live.detections',
+      (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
+        setLiveBoxesByCamera((prev) => ({
+          ...prev,
+          [evt.cameraId]: evt.detections ?? [],
+        }));
+      },
+    );
+
+    socket.on(
       'event.created',
       (evt: { cameraId: string; metadata?: { detections?: DetectionOverlayBox[] } }) => {
         const dets = evt.metadata?.detections;
-        if (dets && dets.length > 0) {
+        if (dets && dets.length > 0 && evt.metadata?.detections?.[0]?.severity !== 'LOW') {
           setBoxesByCamera((prev) => ({ ...prev, [evt.cameraId]: dets }));
           setTimeout(() => {
             setBoxesByCamera((prev) => ({ ...prev, [evt.cameraId]: [] }));
@@ -134,13 +219,32 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
     };
   }, [accessToken]);
 
+  const permittedModels = entitlements?.enabledModels ?? [];
+  const permittedSlugs =
+    entitlements?.enabledModels !== undefined
+      ? new Set(permittedModels.map((m) => m.slug))
+      : null;
+
+  const legendItems = permittedModels
+    .map((m) => MODEL_LEGEND_INFO[m.slug] ?? { label: m.name, dotClass: 'bg-purple-400' });
+
   return (
     <div className={active ? 'space-y-6' : 'hidden'} aria-hidden={!active}>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Live Monitoring</h1>
         <p className="text-sm text-[var(--muted)]">
-          Always-on WebRTC / HLS streams with color-coded AI bounding boxes (Small Flame=Green, Danger Fire=Red, Person=Green, Vehicle=Blue)
+          Always-on WebRTC / HLS streams with per-camera AI bounding box controls
         </p>
+        {legendItems.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[var(--muted)]">
+            {legendItems.map((item, idx) => (
+              <span key={idx} className="inline-flex items-center gap-1.5">
+                <span className={`h-2 w-2 rounded-full ${item.dotClass}`} />
+                {item.label}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {isLoading ? (
@@ -156,6 +260,7 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
               .filter((z) => z.cameraId === cam.id)
               .map((z) => ({
                 name: z.name,
+                zoneType: z.zoneType,
                 points: (z.polygonJson ?? z.polygon ?? []) as { x: number; y: number }[],
               }))
               .filter((z) => z.points.length >= 3);
@@ -163,8 +268,12 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
               <CameraStreamCard
                 key={cam.id}
                 camera={cam}
-                detections={boxesByCamera[cam.id] ?? []}
+                detections={[
+                  ...(liveBoxesByCamera[cam.id] ?? []),
+                  ...(boxesByCamera[cam.id] ?? []),
+                ]}
                 zones={camZones}
+                permittedSlugs={permittedSlugs}
               />
             );
           })}

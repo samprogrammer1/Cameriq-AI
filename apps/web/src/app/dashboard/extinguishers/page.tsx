@@ -3,6 +3,8 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FlameKindling, Plus } from 'lucide-react';
+import { CameraLivePreview } from '@/components/camera-live-preview';
+import { PolygonZone, ZoneCanvas } from '@/components/zone-canvas';
 import { apiFetch, ApiError } from '@/lib/api-client';
 
 interface SiteItem {
@@ -43,6 +45,7 @@ export default function ExtinguishersPage() {
   const [siteId, setSiteId] = useState('');
   const [cameraId, setCameraId] = useState('');
   const [missingThresholdSec, setMissingThresholdSec] = useState(120);
+  const [drawnZones, setDrawnZones] = useState<PolygonZone[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const { data: sites = [] } = useQuery({
@@ -60,6 +63,19 @@ export default function ExtinguishersPage() {
     queryFn: () => apiFetch<ExtinguisherResponse>('/fireguard/extinguishers'),
   });
 
+  const computedBbox = (() => {
+    const pts = drawnZones[0]?.points;
+    if (!pts || pts.length < 3) return { x1: 0.4, y1: 0.3, x2: 0.48, y2: 0.55 };
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    return {
+      x1: Math.min(...xs),
+      y1: Math.min(...ys),
+      x2: Math.max(...xs),
+      y2: Math.max(...ys),
+    };
+  })();
+
   const createMutation = useMutation({
     mutationFn: () =>
       apiFetch('/fireguard/extinguishers', {
@@ -69,13 +85,14 @@ export default function ExtinguishersPage() {
           cameraId: cameraId || cameras[0]?.id,
           stationCode,
           locationLabel: locationLabel || undefined,
-          stationBbox: { x1: 0.4, y1: 0.3, x2: 0.48, y2: 0.55 },
+          stationBbox: computedBbox,
           missingThresholdSec: Number(missingThresholdSec),
         }),
       }),
     onSuccess: () => {
       setStationCode('');
       setLocationLabel('');
+      setDrawnZones([]);
       setFeedback('Extinguisher station registered.');
       queryClient.invalidateQueries({ queryKey: ['extinguisher-stations'] });
     },
@@ -172,6 +189,18 @@ export default function ExtinguishersPage() {
               className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
             />
           </div>
+          <div>
+            <p className="mb-1.5 text-xs text-[var(--muted)]">
+              Mark Extinguisher &amp; Clearance Zone on Live Feed:
+            </p>
+            <ZoneCanvas
+              cameraId={cameraId || cameras[0]?.id}
+              detectionZones={drawnZones}
+              exclusionZones={[]}
+              onChangeDetectionZones={setDrawnZones}
+              onChangeExclusionZones={() => undefined}
+            />
+          </div>
           <button
             onClick={() => createMutation.mutate()}
             disabled={!stationCode.trim() || cameras.length === 0 || createMutation.isPending}
@@ -182,7 +211,13 @@ export default function ExtinguishersPage() {
           </button>
         </div>
 
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 lg:col-span-2">
+        <div className="space-y-6 lg:col-span-2">
+          <CameraLivePreview
+            title="Live Extinguisher & Fire Camera Feed"
+            selectedCameraId={cameraId || cameras[0]?.id}
+            onSelectCameraId={setCameraId}
+          />
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
           <h2 className="mb-4 flex items-center gap-2 font-medium">
             <FlameKindling className="h-4 w-4 text-red-400" />
             Digital Extinguisher Inventory
@@ -215,6 +250,7 @@ export default function ExtinguishersPage() {
               ))}
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>

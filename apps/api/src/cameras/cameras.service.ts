@@ -96,6 +96,10 @@ export class CamerasService {
       include: {
         site: { select: { id: true, name: true } },
         credentials: { select: { encryptedRtspUrl: true, iv: true, authTag: true } },
+        aiConfigs: {
+          where: { enabled: true },
+          include: { model: { select: { slug: true, name: true } } },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
