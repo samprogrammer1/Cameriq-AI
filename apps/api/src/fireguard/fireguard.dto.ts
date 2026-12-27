@@ -83,6 +83,47 @@ export class CreateMonitoringZoneDto {
   occlusionGraceSec?: number;
 }
 
+export class UpdateMonitoringZoneDto {
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  name?: string;
+
+  @ApiProperty({ enum: MonitoringZoneType, required: false })
+  @IsOptional()
+  @IsEnum(MonitoringZoneType)
+  zoneType?: MonitoringZoneType;
+
+  @ApiProperty({ type: [ZonePointDto], required: false })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ZonePointDto)
+  polygon?: ZonePointDto[];
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsInt()
+  @Min(5)
+  @Max(100)
+  minOverlapPct?: number;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsInt()
+  @Min(5)
+  @Max(86400)
+  maxDurationSec?: number;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(300)
+  occlusionGraceSec?: number;
+}
+
 export class CreateExtinguisherStationDto {
   @ApiProperty()
   @IsUUID()
@@ -113,16 +154,16 @@ export class CreateExtinguisherStationDto {
   @Type(() => ZonePointDto)
   accessZone?: ZonePointDto[];
 
-  @ApiProperty({ default: 120 })
+  @ApiProperty({ default: 30 })
   @IsOptional()
   @IsInt()
-  @Min(10)
+  @Min(5)
   missingThresholdSec?: number;
 
   @ApiProperty({ default: 300 })
   @IsOptional()
   @IsInt()
-  @Min(10)
+  @Min(5)
   visibilityThresholdSec?: number;
 
   @ApiProperty({ default: 180 })

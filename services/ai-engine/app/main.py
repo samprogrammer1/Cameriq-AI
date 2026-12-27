@@ -13,7 +13,7 @@ from app.models.base import ModelManifest
 from app.models.registry import ModelRegistry
 from app.worker.stream_monitor import StreamMonitorWorker
 
-stream_monitor = StreamMonitorWorker(alert_interval_sec=settings.alert_interval_sec, required_hits=2)
+stream_monitor = StreamMonitorWorker(alert_interval_sec=settings.alert_interval_sec, required_hits=3)
 
 
 @asynccontextmanager

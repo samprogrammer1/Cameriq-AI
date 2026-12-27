@@ -6,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Camera as CameraIcon, Cpu, Plus, Radar, RefreshCw, Trash2 } from 'lucide-react';
+import { Camera as CameraIcon, Cpu, Pause, Play, Plus, Radar, RefreshCw, Trash2 } from 'lucide-react';
 import { apiFetch, ApiError } from '@/lib/api-client';
 
 interface SiteItem {
@@ -95,6 +95,19 @@ export default function CamerasPage() {
       queryClient.invalidateQueries({ queryKey: ['cameras'] });
       setFeedback(res.message);
     },
+  });
+
+  const pauseMutation = useMutation({
+    mutationFn: ({ cameraId, pause }: { cameraId: string; pause: boolean }) =>
+      apiFetch(`/cameras/${cameraId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ aiStatus: pause ? 'PAUSED' : 'ACTIVE' }),
+      }),
+    onSuccess: (_res, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['cameras'] });
+      setFeedback(vars.pause ? 'Camera monitoring paused.' : 'Camera monitoring resumed.');
+    },
+    onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to update camera'),
   });
 
   const deleteMutation = useMutation({
@@ -491,18 +504,49 @@ export default function CamerasPage() {
                     {cam.maskedRtspUrl}
                   </td>
                   <td className="px-4 py-3">
-                    <span
-                      className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${
-                        cam.streamStatus === 'ONLINE'
-                          ? 'bg-emerald-500/15 text-emerald-400'
-                          : 'bg-slate-500/15 text-slate-400'
-                      }`}
-                    >
-                      {cam.streamStatus}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${
+                          cam.streamStatus === 'ONLINE'
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : 'bg-slate-500/15 text-slate-400'
+                        }`}
+                      >
+                        {cam.streamStatus}
+                      </span>
+                      {cam.aiStatus === 'PAUSED' && (
+                        <span className="inline-flex rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-400">
+                          PAUSED
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-2">
+                      <button
+                        onClick={() =>
+                          pauseMutation.mutate({
+                            cameraId: cam.id,
+                            pause: cam.aiStatus !== 'PAUSED',
+                          })
+                        }
+                        className={`rounded border px-2 py-1 text-xs font-medium inline-flex items-center gap-1 ${
+                          cam.aiStatus === 'PAUSED'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25'
+                            : 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+                        }`}
+                        title={cam.aiStatus === 'PAUSED' ? 'Resume Camera' : 'Pause Camera'}
+                      >
+                        {cam.aiStatus === 'PAUSED' ? (
+                          <>
+                            <Play className="h-3 w-3" /> Resume
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="h-3 w-3" /> Pause
+                          </>
+                        )}
+                      </button>
                       <Link
                         href={`/dashboard/cameras/${cam.id}/ai`}
                         className="rounded border border-[var(--border)] p-1.5 hover:bg-[var(--border)]/40"

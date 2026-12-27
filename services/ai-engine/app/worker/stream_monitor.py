@@ -113,15 +113,16 @@ class YoloOnnxFireDetector:
 
         boxes_xywh = preds[:, :4]
         class_scores = preds[:, 4:]
-        if not allow_smoke:
-            # Fire Detection only -> use class 0 (fire), ignore smoke class 1
-            best_classes = np.zeros(preds.shape[0], dtype=np.int64)
-            best_scores = class_scores[:, 0]
-            thresh = max(0.45, confidence_threshold)
-        else:
-            best_classes = class_scores.argmax(axis=1)
-            best_scores = class_scores.max(axis=1)
-            thresh = max(0.45, confidence_threshold)
+        scores = class_scores.copy()
+        for cid, cname in self.class_names.items():
+            if cid < scores.shape[1] and cname.lower() not in ("fire", "smoke"):
+                scores[:, cid] = 0.0
+            if not allow_smoke and cid < scores.shape[1] and cname.lower() == "smoke":
+                scores[:, cid] = 0.0
+
+        best_classes = scores.argmax(axis=1)
+        best_scores = scores.max(axis=1)
+        thresh = max(0.55, confidence_threshold)
 
         mask = best_scores >= thresh
         if not np.any(mask):
@@ -130,8 +131,10 @@ class YoloOnnxFireDetector:
         idx = int(np.argmax(best_scores))
         conf = float(best_scores[idx])
         cls_id = int(best_classes[idx])
-        label = self.class_names.get(cls_id, "fire")
-        if label == "smoke" and conf < max(0.70, confidence_threshold):
+        label = self.class_names.get(cls_id, "fire").lower()
+        if label not in ("fire", "smoke"):
+            return False, 0.0, None, "fire"
+        if label == "smoke" and conf < max(0.68, confidence_threshold):
             return False, 0.0, None, "fire"
 
         cx, cy, bw, bh = boxes_xywh[idx]
@@ -155,11 +158,18 @@ class YoloOnnxCocoDetector:
 
     COCO_LABELS = {0: "person", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 
-    def __init__(self, model_path: str) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        labels: dict[int, str] | None = None,
+        close_up_person_boost: bool = True,
+    ) -> None:
         self.session = None
         self.input_name: str | None = None
         self.input_h: int = 640
         self.input_w: int = 640
+        self.labels = labels or self.COCO_LABELS
+        self.close_up_person_boost = close_up_person_boost
         path = Path(model_path)
         if path.exists():
             try:
@@ -212,7 +222,11 @@ class YoloOnnxCocoDetector:
         best_scores = class_scores.max(axis=1)
 
         # Close-up webcam upper-body typically scores 0.35-0.75 on COCO YOLOv8n
-        thresh = 0.28 if 0 in target_class_ids else max(0.35, confidence_threshold)
+        thresh = (
+            0.28
+            if (self.close_up_person_boost and 0 in target_class_ids)
+            else max(0.45, confidence_threshold)
+        )
         cls_mask = np.isin(best_classes, list(target_class_ids)) & (best_scores >= thresh)
         indices = np.where(cls_mask)[0]
 
@@ -246,7 +260,7 @@ class YoloOnnxCocoDetector:
                         cls_id, conf, bbox = nms_meta[int(k)]
                         results.append(
                             {
-                                "label": self.COCO_LABELS.get(cls_id, "object"),
+                                "label": self.labels.get(cls_id, "object"),
                                 "confidence": conf,
                                 "bbox": bbox,
                             }
@@ -270,8 +284,8 @@ def detect_fire_in_rgb(
     g = frame[:, :, 1].astype(np.int16)
     b = frame[:, :, 2].astype(np.int16)
 
-    flame_mask = (r > 195) & (g > 70) & (b < 165) & (r > g + 12) & (g > b + 12)
-    halo_mask = (r > 180) & (g >= 45) & (g <= 165) & (b < 105) & (r > g + 30)
+    flame_mask = (r > 220) & (g > 110) & (b < 140) & (r > g + 20) & (r - b > 65)
+    halo_mask = (r > 190) & (g >= 50) & (g <= 165) & (b < 95) & (r > g + 35)
 
     flame_ratio = float(flame_mask.mean())
     halo_ratio = float(halo_mask.mean())
@@ -541,7 +555,7 @@ class _ZoneIntrusionMonitor:
         sub = self._bg_sub.get(camera_id)
         if sub is None:
             sub = cv2.createBackgroundSubtractorMOG2(
-                history=120, varThreshold=36, detectShadows=False
+                history=120, varThreshold=55, detectShadows=False
             )
             self._bg_sub[camera_id] = sub
             self._warmup[camera_id] = 0
@@ -549,7 +563,7 @@ class _ZoneIntrusionMonitor:
         bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
         fg = sub.apply(bgr)
         self._warmup[camera_id] = self._warmup.get(camera_id, 0) + 1
-        if self._warmup[camera_id] < 5:
+        if self._warmup[camera_id] < 6:
             return []
 
         kernel = np.ones((5, 5), np.uint8)
@@ -557,6 +571,15 @@ class _ZoneIntrusionMonitor:
         fg = cv2.dilate(fg, kernel, iterations=1)
 
         h, w = frame_rgb.shape[:2]
+        if (float(np.count_nonzero(fg > 0)) / float(max(1, h * w))) > 0.75:
+            # Global lighting/exposure shift across whole frame — not a localized intrusion
+            for z in zones:
+                zid = str(z.get("id") or z.get("name") or "")
+                if zid:
+                    self._hits[(camera_id, zid)] = 0
+                    self._entered_at.pop((camera_id, zid), None)
+            return []
+
         now = time.monotonic()
         alerts: list[dict] = []
 
@@ -583,7 +606,7 @@ class _ZoneIntrusionMonitor:
             overlap_mask = (fg > 0) & (zone_mask > 0)
             overlap_pixels = float(np.count_nonzero(overlap_mask))
             overlap_pct = (overlap_pixels / zone_area) * 100.0
-            threshold_pct = max(4.0, min_overlap * 0.35)
+            threshold_pct = max(8.0, min_overlap * 0.4)
             zkey = (camera_id, zone_id)
 
             if overlap_pct >= threshold_pct:
@@ -638,17 +661,129 @@ class _ZoneIntrusionMonitor:
         return alerts
 
 
+class _ExtinguisherMonitor:
+    """
+    4-state Reference Visibility Engine (VISIBLE -> SUSPECTED_LOST -> VISIBILITY_LOST -> RECOVERED)
+    using Normalized Cross-Correlation + HSV Histogram similarity on any registered ROI.
+    """
+
+    def __init__(self) -> None:
+        self._ref_gray: dict[tuple[str, str], np.ndarray] = {}
+        self._ref_hist: dict[tuple[str, str], np.ndarray] = {}
+        self._missing_since: dict[tuple[str, str], float] = {}
+        self._lost_notified: dict[tuple[str, str], bool] = {}
+
+    @staticmethod
+    def _extract_features(roi_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        patch = cv2.resize(roi_rgb, (64, 64), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+        return gray, hist
+
+    def evaluate(
+        self,
+        camera_id: str,
+        frame_rgb: np.ndarray,
+        extinguishers: list[dict],
+    ) -> list[dict]:
+        if not extinguishers or frame_rgb.size == 0:
+            return []
+
+        h, w = frame_rgb.shape[:2]
+        now = time.monotonic()
+        results: list[dict] = []
+
+        for st in extinguishers:
+            bbox = st.get("stationBbox")
+            if not isinstance(bbox, dict):
+                continue
+            st_id = str(st.get("id") or st.get("stationCode") or "fe")
+            code = str(st.get("stationCode") or "OBJ")
+            thresh_sec = float(st.get("missingThresholdSec", 30))
+
+            bx1 = float(bbox.get("x1", 0.4))
+            by1 = float(bbox.get("y1", 0.3))
+            bx2 = float(bbox.get("x2", 0.5))
+            by2 = float(bbox.get("y2", 0.6))
+            x1 = max(0, int(bx1 * w))
+            y1 = max(0, int(by1 * h))
+            x2 = min(w, max(x1 + 2, int(bx2 * w)))
+            y2 = min(h, max(y1 + 2, int(by2 * h)))
+
+            roi = frame_rgb[y1:y2, x1:x2]
+            if roi.size == 0:
+                continue
+
+            curr_gray, curr_hist = self._extract_features(roi)
+            ekey = (camera_id, st_id)
+            if ekey not in self._ref_gray:
+                self._ref_gray[ekey] = curr_gray
+                self._ref_hist[ekey] = curr_hist
+                results.append(
+                    {
+                        "stationId": st_id,
+                        "stationCode": code,
+                        "state": "VISIBLE",
+                        "visibilityScore": 1.0,
+                        "elapsedSec": 0.0,
+                        "bbox": {"x1": bx1, "y1": by1, "x2": bx2, "y2": by2},
+                    }
+                )
+                continue
+
+            ref_gray = self._ref_gray[ekey]
+            ref_hist = self._ref_hist[ekey]
+            ncc = float(cv2.matchTemplate(curr_gray, ref_gray, cv2.TM_CCOEFF_NORMED)[0][0])
+            hist_sim = float(cv2.compareHist(curr_hist, ref_hist, cv2.HISTCMP_CORREL))
+            vis_score = max(0.0, min(1.0, 0.65 * max(0.0, ncc) + 0.35 * max(0.0, hist_sim)))
+
+            if vis_score < 0.48:
+                since = self._missing_since.setdefault(ekey, now)
+                elapsed = now - since
+                is_lost = elapsed >= thresh_sec
+                if is_lost:
+                    self._lost_notified[ekey] = True
+                results.append(
+                    {
+                        "stationId": st_id,
+                        "stationCode": code,
+                        "state": "VISIBILITY_LOST" if is_lost else "SUSPECTED_LOST",
+                        "visibilityScore": round(vis_score, 3),
+                        "elapsedSec": round(elapsed, 1),
+                        "bbox": {"x1": bx1, "y1": by1, "x2": bx2, "y2": by2},
+                    }
+                )
+            else:
+                was_lost = self._lost_notified.pop(ekey, False)
+                self._missing_since.pop(ekey, None)
+                results.append(
+                    {
+                        "stationId": st_id,
+                        "stationCode": code,
+                        "state": "RECOVERED" if was_lost else "VISIBLE",
+                        "visibilityScore": round(vis_score, 3),
+                        "elapsedSec": 0.0,
+                        "bbox": {"x1": bx1, "y1": by1, "x2": bx2, "y2": by2},
+                    }
+                )
+
+        return results
+
+
 class StreamMonitorWorker:
     """
     Polls active cameras, reads continuous RTSP frames via PersistentStreamReader,
-    runs YOLO ONNX Fire/Smoke (when weights exist) or sensitive chromaticity+halo+flicker
-    detection, plus live polygon zone intrusion/YellowGuard monitoring.
+    runs YOLO ONNX Fire/Smoke (when weights exist) + flicker verification,
+    plus live polygon zone intrusion, ExtinguisherGuard, and Person/Vehicle tracking.
     """
 
     def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 3) -> None:
         self.alert_interval_sec = alert_interval_sec
         self.required_hits = required_hits
         self._last_alert_at: dict[tuple[str, str], float] = {}
+        self._last_coco_at: dict[tuple[str, str], float] = {}
         self._consecutive_hits: dict[tuple[str, str], int] = {}
         self._prev_frame: dict[str, np.ndarray] = {}
         self._last_label: dict[str, str] = {}
@@ -656,7 +791,13 @@ class StreamMonitorWorker:
         self._reader = PersistentStreamReader()
         self._yolo = YoloOnnxFireDetector(settings.fire_onnx_path)
         self._coco = YoloOnnxCocoDetector(settings.yolo_coco_path)
+        self._ppe = YoloOnnxCocoDetector(
+            settings.ppe_onnx_path,
+            labels={0: "Without Helmet", 1: "With Helmet"},
+            close_up_person_boost=False,
+        )
         self._zone_monitor = _ZoneIntrusionMonitor()
+        self._extinguisher_monitor = _ExtinguisherMonitor()
 
     def evaluate_frame_with_temporal_gate(
         self,
@@ -689,8 +830,9 @@ class StreamMonitorWorker:
             self._consecutive_hits[key] = 0
             return False, 0.0, None
 
-        if not used_yolo and not is_flickering_flame(prev, frame, bbox):
-            # Static light source (e.g. warm night bulb) -> reset hits
+        # Require temporal flicker unless YOLO confidence is very high (>= 0.85)
+        if (not used_yolo or confidence < 0.85) and not is_flickering_flame(prev, frame, bbox):
+            # Static light source / wooden wall / skin -> reset hits
             self._consecutive_hits[key] = 0
             return False, confidence, None
 
@@ -750,10 +892,20 @@ class StreamMonitorWorker:
                     )
 
         all_zones = monitoring_zones + config_zones
+        extinguishers: list[dict] = list(cam.get("extinguishers") or [])
         fire_cfg = next((c for c in configs if c.get("modelSlug") == "fire-detector-v1"), None)
+        ext_cfg = next((c for c in configs if c.get("modelSlug") == "extinguisher-guard-v1"), None)
         person_cfg = next((c for c in configs if c.get("modelSlug") == "person-detector-v1"), None)
         vehicle_cfg = next((c for c in configs if c.get("modelSlug") == "vehicle-detector-v1"), None)
-        if not fire_cfg and not all_zones and not person_cfg and not vehicle_cfg:
+        ppe_cfg = next((c for c in configs if c.get("modelSlug") == "ppe-safety-v1"), None)
+        if (
+            not fire_cfg
+            and not all_zones
+            and not (ext_cfg and extinguishers)
+            and not person_cfg
+            and not vehicle_cfg
+            and not ppe_cfg
+        ):
             return
 
         if self._reader.in_cooldown(camera_id):
@@ -780,6 +932,11 @@ class StreamMonitorWorker:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
             await self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
 
+        if ext_cfg and extinguishers:
+            await self._run_extinguisher_check(
+                client, headers, camera_id, organization_id, ext_cfg["modelId"], extinguishers, frame
+            )
+
         if person_cfg and self._coco.available:
             await self._run_coco_check(
                 client, headers, camera_id, organization_id, person_cfg, {0}, frame
@@ -788,6 +945,11 @@ class StreamMonitorWorker:
         if vehicle_cfg and self._coco.available:
             await self._run_coco_check(
                 client, headers, camera_id, organization_id, vehicle_cfg, {2, 3, 5, 7}, frame
+            )
+
+        if ppe_cfg and self._ppe.available:
+            await self._run_ppe_check(
+                client, headers, camera_id, organization_id, ppe_cfg, frame
             )
 
     async def _run_fire_check(
@@ -983,6 +1145,12 @@ class StreamMonitorWorker:
     ) -> None:
         """Stream live Person/Vehicle bounding boxes over WebSocket without saving snapshots or DB rows."""
         model_slug = str(cfg.get("modelSlug", "person-detector-v1"))
+        now = time.monotonic()
+        ckey = (camera_id, model_slug)
+        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.9:
+            return
+        self._last_coco_at[ckey] = now
+
         threshold = float(cfg.get("confidenceThreshold", 0.45))
         hits = await asyncio.to_thread(self._coco.detect_classes, frame, class_ids, threshold)
 
@@ -1006,3 +1174,206 @@ class StreamMonitorWorker:
                 "detections": detections,
             },
         )
+
+    async def _run_extinguisher_check(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        camera_id: str,
+        organization_id: str,
+        model_id: str,
+        extinguishers: list[dict],
+        frame: np.ndarray,
+    ) -> None:
+        ext_states = await asyncio.to_thread(
+            self._extinguisher_monitor.evaluate, camera_id, frame, extinguishers
+        )
+        if not ext_states:
+            return
+
+        live_boxes: list[dict] = []
+        for st in ext_states:
+            state = st["state"]
+            score = round(float(st.get("visibilityScore", 0.0)), 2)
+            if state in ("VISIBLE", "RECOVERED"):
+                label = f"{st['stationCode']} {state}"
+                risk_level = "LOW_FLAME"
+                sev = "LOW"
+            elif state == "SUSPECTED_LOST":
+                label = f"{st['stationCode']} BLOCKED ({st['elapsedSec']:.0f}s)"
+                risk_level = "MEDIUM"
+                sev = "MEDIUM"
+            else:
+                label = f"{st['stationCode']} VISIBILITY LOST"
+                risk_level = "DANGER"
+                sev = "HIGH"
+
+            live_boxes.append(
+                {
+                    "label": label,
+                    "modelSlug": "extinguisher-guard-v1",
+                    "confidence": score,
+                    "severity": sev,
+                    "riskLevel": risk_level,
+                    "bbox": st["bbox"],
+                }
+            )
+
+        try:
+            await client.post(
+                f"{settings.api_base_url}/events/worker-live-boxes",
+                headers=headers,
+                json={
+                    "organizationId": organization_id,
+                    "cameraId": camera_id,
+                    "detections": live_boxes,
+                },
+            )
+        except Exception:
+            pass
+
+        now = time.monotonic()
+        for st in ext_states:
+            if st["state"] != "VISIBILITY_LOST":
+                continue
+
+            key = (camera_id, f"ext:{st['stationId']}")
+            last_ts = self._last_alert_at.get(key)
+            if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
+                continue
+
+            self._last_alert_at[key] = now
+            severity = "LOW" if settings.shadow_mode else "HIGH"
+            score = round(float(st.get("visibilityScore", 0.0)), 2)
+            detections = [
+                {
+                    "label": f"{st['stationCode']} VISIBILITY LOST",
+                    "modelSlug": "extinguisher-guard-v1",
+                    "confidence": max(0.5, round(1.0 - score, 2)),
+                    "severity": severity,
+                    "riskLevel": "DANGER",
+                    "bbox": st["bbox"],
+                }
+            ]
+            raw_snap, annotated_snap = await asyncio.to_thread(
+                save_rgb_snapshot, frame, camera_id, detections
+            )
+            await asyncio.to_thread(_prune_old_snapshots)
+            payload = {
+                "organizationId": organization_id,
+                "cameraId": camera_id,
+                "modelId": model_id,
+                "eventType": "extinguisher_missing",
+                "severity": severity,
+                "confidence": max(0.5, round(1.0 - score, 2)),
+                "occurredAt": datetime.now(timezone.utc).isoformat(),
+                "metadata": {
+                    "source": "extinguisher_guard_monitor",
+                    "stationCode": st["stationCode"],
+                    "state": st["state"],
+                    "elapsedSec": st["elapsedSec"],
+                    "visibilityScore": st["visibilityScore"],
+                    "riskLevel": "DANGER",
+                    "detections": detections,
+                },
+                **(
+                    {"snapshotKeyRaw": raw_snap, "snapshotKeyAnnotated": annotated_snap}
+                    if raw_snap and annotated_snap
+                    else {}
+                ),
+            }
+            await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
+            logger.warning(
+                "EXTINGUISHER ALERT on camera %s (station=%s, state=%s, elapsed=%.1fs, score=%.2f, snapshot=%s)",
+                camera_id,
+                st["stationCode"],
+                st["state"],
+                st["elapsedSec"],
+                st["visibilityScore"],
+                annotated_snap,
+            )
+
+    async def _run_ppe_check(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        camera_id: str,
+        organization_id: str,
+        cfg: dict,
+        frame: np.ndarray,
+    ) -> None:
+        """Runs YOLO26n Helmet/PPE detector: With Helmet=Green live box, Without Helmet=Red alert."""
+        now = time.monotonic()
+        ckey = (camera_id, "ppe-safety-v1")
+        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.9:
+            return
+        self._last_coco_at[ckey] = now
+
+        threshold = float(cfg.get("confidenceThreshold", 0.5))
+        hits = await asyncio.to_thread(self._ppe.detect_classes, frame, {0, 1}, threshold)
+        detections = []
+        violations = []
+        for h in hits:
+            is_violation = h["label"].lower().startswith("without")
+            det = {
+                "label": h["label"],
+                "modelSlug": "ppe-safety-v1",
+                "confidence": h["confidence"],
+                "severity": "HIGH" if is_violation else "LOW",
+                "riskLevel": "DANGER" if is_violation else "LOW_FLAME",
+                "bbox": h["bbox"],
+            }
+            detections.append(det)
+            if is_violation:
+                violations.append(det)
+
+        await client.post(
+            f"{settings.api_base_url}/events/worker-live-boxes",
+            headers=headers,
+            json={
+                "organizationId": organization_id,
+                "cameraId": camera_id,
+                "detections": detections,
+            },
+        )
+
+        if not violations:
+            self._consecutive_hits[ckey] = 0
+            return
+
+        ppe_hits = self._consecutive_hits.get(ckey, 0) + 1
+        self._consecutive_hits[ckey] = ppe_hits
+        if ppe_hits < 2:
+            return
+
+        last_ts = self._last_alert_at.get(ckey)
+        if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
+            return
+
+        self._last_alert_at[ckey] = now
+        severity = "LOW" if settings.shadow_mode else "HIGH"
+        raw_snap, annotated_snap = await asyncio.to_thread(
+            save_rgb_snapshot, frame, camera_id, violations
+        )
+        await asyncio.to_thread(_prune_old_snapshots)
+        payload = {
+            "organizationId": organization_id,
+            "cameraId": camera_id,
+            "modelId": cfg["modelId"],
+            "eventType": "ppe_no_helmet",
+            "severity": severity,
+            "confidence": max(v["confidence"] for v in violations),
+            "occurredAt": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "source": "yolo26n_ppe_onnx",
+                "riskLevel": "DANGER",
+                "detections": violations,
+            },
+            **(
+                {"snapshotKeyRaw": raw_snap, "snapshotKeyAnnotated": annotated_snap}
+                if raw_snap and annotated_snap
+                else {}
+            ),
+        }
+        await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
+        logger.warning("PPE NO-HELMET ALERT on camera %s (snapshot=%s)", camera_id, annotated_snap)

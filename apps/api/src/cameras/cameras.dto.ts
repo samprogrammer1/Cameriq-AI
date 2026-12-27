@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { CameraType, PermissionAction, PermissionEffect } from '@prisma/client';
+import { AiProcessingStatus, CameraType, PermissionAction, PermissionEffect } from '@prisma/client';
 import {
   IsBoolean,
   IsDateString,
@@ -97,6 +97,11 @@ export class UpdateCameraDto {
   @Min(1)
   @Max(120)
   fps?: number;
+
+  @ApiProperty({ required: false, enum: AiProcessingStatus })
+  @IsOptional()
+  @IsEnum(AiProcessingStatus)
+  aiStatus?: AiProcessingStatus;
 }
 
 export class AssignCameraPermissionDto {

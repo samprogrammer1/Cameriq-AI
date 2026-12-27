@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Eye, EyeOff } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Eye, EyeOff, Pause, Play } from 'lucide-react';
 import { io } from 'socket.io-client';
 import { DetectionOverlayBox, HlsPlayer, LiveZonePolygon } from '@/components/hls-player';
 import { apiFetch } from '@/lib/api-client';
@@ -16,6 +16,7 @@ interface CameraItem {
   id: string;
   name: string;
   streamStatus: string;
+  aiStatus?: string;
   site: { name: string };
   aiConfigs?: CameraAiModelRef[];
 }
@@ -63,13 +64,30 @@ function CameraStreamCard({
   zones: LiveZonePolygon[];
   permittedSlugs: Set<string> | null;
 }) {
+  const queryClient = useQueryClient();
   const [urls, setUrls] = useState<{ hls: string | null; webrtc: string | null }>({
     hls: null,
     webrtc: null,
   });
   const [showBoxes, setShowBoxes] = useState(true);
+  const isPaused = camera.aiStatus === 'PAUSED';
+
+  const pauseMutation = useMutation({
+    mutationFn: (pause: boolean) =>
+      apiFetch(`/cameras/${camera.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ aiStatus: pause ? 'PAUSED' : 'ACTIVE' }),
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['cameras'] });
+    },
+  });
 
   useEffect(() => {
+    if (isPaused) {
+      setUrls({ hls: null, webrtc: null });
+      return;
+    }
     let active = true;
     const fetchToken = () => {
       apiFetch<StreamTokenResponse>(`/cameras/${camera.id}/stream-token`, { method: 'POST' })
@@ -87,35 +105,57 @@ function CameraStreamCard({
       active = false;
       clearInterval(refreshTimer);
     };
-  }, [camera.id]);
+  }, [camera.id, isPaused]);
 
   const activeModels = (camera.aiConfigs ?? [])
     .map((c) => c.model)
     .filter((m) => !permittedSlugs || permittedSlugs.has(m.slug));
 
-  const visibleDetections = showBoxes
-    ? detections.filter(
-        (d) => !permittedSlugs || !d.modelSlug || permittedSlugs.has(d.modelSlug),
-      )
-    : [];
-  const visibleZones = showBoxes ? zones : [];
+  const visibleDetections =
+    showBoxes && !isPaused
+      ? detections.filter(
+          (d) => !permittedSlugs || !d.modelSlug || permittedSlugs.has(d.modelSlug),
+        )
+      : [];
+  const visibleZones = showBoxes && !isPaused ? zones : [];
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-      <HlsPlayer
-        src={urls.hls}
-        webrtcSrc={urls.webrtc}
-        cameraName={camera.name}
-        detections={visibleDetections}
-        zones={visibleZones}
-      />
+      {isPaused ? (
+        <div className="flex aspect-video w-full flex-col items-center justify-center gap-2 bg-black/90 text-xs text-amber-400">
+          <Pause className="h-6 w-6" />
+          <span>Camera Paused (Stream &amp; AI Monitoring stopped)</span>
+        </div>
+      ) : (
+        <HlsPlayer
+          src={urls.hls}
+          webrtcSrc={urls.webrtc}
+          cameraName={camera.name}
+          detections={visibleDetections}
+          zones={visibleZones}
+        />
+      )}
       <div className="space-y-2.5 px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div>
             <p className="text-sm font-medium">{camera.name}</p>
             <p className="text-xs text-[var(--muted)]">{camera.site?.name}</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={pauseMutation.isPending}
+              onClick={() => pauseMutation.mutate(!isPaused)}
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                isPaused
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-400'
+              }`}
+              title={isPaused ? 'Resume camera & AI' : 'Pause camera & AI'}
+            >
+              {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+              {isPaused ? 'Resume' : 'Pause'}
+            </button>
             <button
               type="button"
               onClick={() => setShowBoxes((v) => !v)}
@@ -162,6 +202,8 @@ function CameraStreamCard({
 
 export function PersistentLiveMonitor({ active }: { active: boolean }) {
   const accessToken = useAuthStore((s) => s.accessToken);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [boxesByCamera, setBoxesByCamera] = useState<Record<string, DetectionOverlayBox[]>>({});
   const [liveBoxesByCamera, setLiveBoxesByCamera] = useState<
     Record<string, DetectionOverlayBox[]>
@@ -194,6 +236,7 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
     socket.on(
       'live.detections',
       (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
+        if (!activeRef.current) return;
         setLiveBoxesByCamera((prev) => ({
           ...prev,
           [evt.cameraId]: evt.detections ?? [],

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertOctagon, Plus, Trash2 } from 'lucide-react';
+import { AlertOctagon, Pencil, Plus, Trash2 } from 'lucide-react';
 import { PolygonZone, ZoneCanvas } from '@/components/zone-canvas';
 import { apiFetch, ApiError } from '@/lib/api-client';
 
@@ -22,16 +22,17 @@ interface MonitoringZoneItem {
   targetClasses: string[];
   polygon?: { x: number; y: number }[];
   polygonJson?: { x: number; y: number }[];
-  camera: { name: string };
+  camera: { id?: string; name: string };
 }
 
 export default function YellowGuardPage() {
   const queryClient = useQueryClient();
+  const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [cameraId, setCameraId] = useState('');
   const [zoneType, setZoneType] = useState('YELLOW_LINE');
   const [minOverlapPct, setMinOverlapPct] = useState(30);
-  const [maxDurationSec, setMaxDurationSec] = useState(300);
+  const [maxDurationSec, setMaxDurationSec] = useState('30');
   const [drawnZones, setDrawnZones] = useState<PolygonZone[]>([]);
   const [exclusionZones, setExclusionZones] = useState<PolygonZone[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -57,7 +58,7 @@ export default function YellowGuardPage() {
           name,
           zoneType,
           minOverlapPct: Number(minOverlapPct),
-          maxDurationSec: Number(maxDurationSec),
+          maxDurationSec: Math.max(5, Number(maxDurationSec) || 5),
           polygon: activePolygon,
         }),
       }),
@@ -70,6 +71,52 @@ export default function YellowGuardPage() {
     },
     onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to create zone'),
   });
+
+  const updateMutation = useMutation({
+    mutationFn: () =>
+      apiFetch(`/fireguard/yellow-zones/${editingZoneId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name,
+          zoneType,
+          minOverlapPct: Number(minOverlapPct),
+          maxDurationSec: Math.max(5, Number(maxDurationSec) || 5),
+          ...(activePolygon && activePolygon.length >= 3 ? { polygon: activePolygon } : {}),
+        }),
+      }),
+    onSuccess: () => {
+      setEditingZoneId(null);
+      setName('');
+      setDrawnZones([]);
+      setExclusionZones([]);
+      setFeedback('YellowGuard monitoring zone updated.');
+      queryClient.invalidateQueries({ queryKey: ['yellow-zones'] });
+    },
+    onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to update zone'),
+  });
+
+  const startEditZone = (z: MonitoringZoneItem) => {
+    setEditingZoneId(z.id);
+    setName(z.name);
+    setCameraId(z.cameraId ?? z.camera?.id ?? '');
+    setZoneType(z.zoneType);
+    setMinOverlapPct(z.minOverlapPct);
+    setMaxDurationSec(String(z.maxDurationSec));
+    const pts = z.polygonJson ?? z.polygon;
+    setDrawnZones(pts && pts.length >= 3 ? [{ name: z.name, points: pts }] : []);
+    setExclusionZones([]);
+    setFeedback(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingZoneId(null);
+    setName('');
+    setDrawnZones([]);
+    setExclusionZones([]);
+    setMaxDurationSec('30');
+    setMinOverlapPct(30);
+    setFeedback(null);
+  };
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiFetch(`/fireguard/yellow-zones/${id}`, { method: 'DELETE' }),
@@ -142,9 +189,25 @@ export default function YellowGuardPage() {
                 type="number"
                 min={5}
                 value={maxDurationSec}
-                onChange={(e) => setMaxDurationSec(Number(e.target.value))}
+                onChange={(e) => setMaxDurationSec(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
               />
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {['5', '10', '30', '60', '300'].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setMaxDurationSec(sec)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium border ${
+                      maxDurationSec === sec
+                        ? 'border-blue-500 bg-blue-500/20 text-blue-400'
+                        : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--foreground)]'
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
           <div>
@@ -174,20 +237,31 @@ export default function YellowGuardPage() {
               Mark at least 3 points on the video and click &ldquo;Finish Polygon&rdquo; before saving.
             </p>
           )}
-          <button
-            onClick={() => createMutation.mutate()}
-            disabled={
-              !name.trim() ||
-              cameras.length === 0 ||
-              !activePolygon ||
-              activePolygon.length < 3 ||
-              createMutation.isPending
-            }
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
-          >
-            <Plus className="h-4 w-4" />
-            Save Monitoring Zone
-          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={() => (editingZoneId ? updateMutation.mutate() : createMutation.mutate())}
+              disabled={
+                !name.trim() ||
+                cameras.length === 0 ||
+                (!editingZoneId && (!activePolygon || activePolygon.length < 3)) ||
+                createMutation.isPending ||
+                updateMutation.isPending
+              }
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
+            >
+              <Plus className="h-4 w-4" />
+              {editingZoneId ? 'Update Monitoring Zone' : 'Save Monitoring Zone'}
+            </button>
+            {editingZoneId && (
+              <button
+                type="button"
+                onClick={cancelEdit}
+                className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:text-[var(--foreground)]"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 lg:col-span-2">
@@ -212,12 +286,24 @@ export default function YellowGuardPage() {
                       {z.maxDurationSec}s
                     </p>
                   </div>
-                  <button
-                    onClick={() => deleteMutation.mutate(z.id)}
-                    className="rounded border border-[var(--border)] p-1.5 text-red-400 hover:bg-red-500/10"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => startEditZone(z)}
+                      title="Edit zone"
+                      className="rounded border border-[var(--border)] p-1.5 text-blue-400 hover:bg-blue-500/10"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteMutation.mutate(z.id)}
+                      title="Delete zone"
+                      className="rounded border border-[var(--border)] p-1.5 text-red-400 hover:bg-red-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

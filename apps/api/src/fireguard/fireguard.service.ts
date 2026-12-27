@@ -5,6 +5,7 @@ import {
   CreateExtinguisherStationDto,
   CreateMonitoringZoneDto,
   UpdateExtinguisherStatusDto,
+  UpdateMonitoringZoneDto,
 } from './fireguard.dto';
 
 @Injectable()
@@ -39,6 +40,28 @@ export class FireguardService {
         minOverlapPct: dto.minOverlapPct ?? 30,
         maxDurationSec: dto.maxDurationSec ?? 300,
         occlusionGraceSec: dto.occlusionGraceSec ?? 20,
+      },
+      include: { camera: { select: { id: true, name: true } } },
+    });
+  }
+
+  async updateYellowZone(organizationId: string, zoneId: string, dto: UpdateMonitoringZoneDto) {
+    const zone = await this.prisma.monitoringZone.findFirst({
+      where: { id: zoneId, organizationId },
+    });
+    if (!zone) throw new NotFoundException('Monitoring zone not found');
+
+    return this.prisma.monitoringZone.update({
+      where: { id: zoneId },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name } : {}),
+        ...(dto.zoneType !== undefined ? { zoneType: dto.zoneType } : {}),
+        ...(dto.minOverlapPct !== undefined ? { minOverlapPct: dto.minOverlapPct } : {}),
+        ...(dto.maxDurationSec !== undefined ? { maxDurationSec: dto.maxDurationSec } : {}),
+        ...(dto.occlusionGraceSec !== undefined ? { occlusionGraceSec: dto.occlusionGraceSec } : {}),
+        ...(dto.polygon !== undefined
+          ? { polygonJson: dto.polygon as unknown as Prisma.InputJsonValue }
+          : {}),
       },
       include: { camera: { select: { id: true, name: true } } },
     });

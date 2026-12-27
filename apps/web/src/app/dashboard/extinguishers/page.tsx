@@ -44,7 +44,7 @@ export default function ExtinguishersPage() {
   const [locationLabel, setLocationLabel] = useState('');
   const [siteId, setSiteId] = useState('');
   const [cameraId, setCameraId] = useState('');
-  const [missingThresholdSec, setMissingThresholdSec] = useState(120);
+  const [missingThresholdSec, setMissingThresholdSec] = useState('30');
   const [drawnZones, setDrawnZones] = useState<PolygonZone[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -86,7 +86,7 @@ export default function ExtinguishersPage() {
           stationCode,
           locationLabel: locationLabel || undefined,
           stationBbox: computedBbox,
-          missingThresholdSec: Number(missingThresholdSec),
+          missingThresholdSec: Math.max(5, Number(missingThresholdSec) || 5),
         }),
       }),
     onSuccess: () => {
@@ -183,11 +183,27 @@ export default function ExtinguishersPage() {
             <label className="mb-1 block text-xs text-[var(--muted)]">Missing Threshold (sec)</label>
             <input
               type="number"
-              min={10}
+              min={5}
               value={missingThresholdSec}
-              onChange={(e) => setMissingThresholdSec(Number(e.target.value))}
+              onChange={(e) => setMissingThresholdSec(e.target.value)}
               className="w-full rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
             />
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {['5', '10', '30', '60', '120'].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => setMissingThresholdSec(sec)}
+                  className={`rounded px-2 py-0.5 text-[11px] font-medium border ${
+                    missingThresholdSec === sec
+                      ? 'border-blue-500 bg-blue-500/20 text-blue-400'
+                      : 'border-[var(--border)] text-[var(--muted)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  {sec}s
+                </button>
+              ))}
+            </div>
           </div>
           <div>
             <p className="mb-1.5 text-xs text-[var(--muted)]">

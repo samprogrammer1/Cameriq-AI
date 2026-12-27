@@ -22,6 +22,7 @@ import {
   CreateExtinguisherStationDto,
   CreateMonitoringZoneDto,
   UpdateExtinguisherStatusDto,
+  UpdateMonitoringZoneDto,
 } from './fireguard.dto';
 import { FireguardService } from './fireguard.service';
 
@@ -44,6 +45,17 @@ export class FireguardController {
   @ApiOperation({ summary: 'Create a YellowGuard AI floor marking / pathway / exit zone' })
   createZone(@Req() req: { user: JwtUserPayload }, @Body() dto: CreateMonitoringZoneDto) {
     return this.fireguardService.createYellowZone(req.user.organizationId, dto);
+  }
+
+  @Patch('yellow-zones/:zoneId')
+  @RequirePermission(PermissionAction.CONFIGURE_AI)
+  @ApiOperation({ summary: 'Update a YellowGuard AI monitoring zone' })
+  updateZone(
+    @Req() req: { user: JwtUserPayload },
+    @Param('zoneId') zoneId: string,
+    @Body() dto: UpdateMonitoringZoneDto,
+  ) {
+    return this.fireguardService.updateYellowZone(req.user.organizationId, zoneId, dto);
   }
 
   @Delete('yellow-zones/:zoneId')

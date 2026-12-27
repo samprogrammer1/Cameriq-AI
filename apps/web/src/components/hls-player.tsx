@@ -195,6 +195,9 @@ export function HlsPlayer({
     const k = `${d.label} ${d.modelSlug ?? ''}`.toLowerCase();
     return k.includes('fire') || k.includes('smoke');
   });
+  const hasPpeViolation = detections.some((d) =>
+    d.label.toLowerCase().includes('without'),
+  );
   const hasZoneAlert = detections.some((d) =>
     (d.modelSlug ?? '').toLowerCase().includes('yellow-guard'),
   );
@@ -218,7 +221,11 @@ export function HlsPlayer({
             <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
               {hasDanger ? (
                 <span className="rounded bg-red-600/95 px-3 py-1 text-[11px] font-bold tracking-wide text-white shadow-lg">
-                  {hasFire ? 'DANGER: FIRE DETECTED' : 'DANGER: ZONE INTRUSION DETECTED'}
+                  {hasFire
+                    ? 'DANGER: FIRE DETECTED'
+                    : hasPpeViolation
+                      ? 'DANGER: NO HELMET DETECTED'
+                      : 'DANGER: ZONE INTRUSION DETECTED'}
                 </span>
               ) : (
                 <span className="rounded bg-emerald-600/90 px-3 py-1 text-[11px] font-semibold tracking-wide text-white shadow">
