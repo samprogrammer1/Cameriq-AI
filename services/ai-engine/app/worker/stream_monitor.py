@@ -316,6 +316,43 @@ def detect_fire_in_rgb(
     return True, confidence, bbox
 
 
+def has_luminous_fire_core(
+    frame_rgb: np.ndarray,
+    bbox: dict[str, float],
+) -> bool:
+    """
+    Post-YOLO physics gate: verifies that a candidate fire bounding box actually
+    contains a bright luminous flame core (rejecting matte red jackets, orange
+    shirt prints, and warm curtains that YOLO may misclassify).
+    """
+    if frame_rgb.size == 0:
+        return False
+    h, w = frame_rgb.shape[:2]
+    x1 = max(0, int(bbox["x1"] * w))
+    y1 = max(0, int(bbox["y1"] * h))
+    x2 = min(w, max(x1 + 2, int(bbox["x2"] * w)))
+    y2 = min(h, max(y1 + 2, int(bbox["y2"] * h)))
+    roi = frame_rgb[y1:y2, x1:x2]
+    if roi.size == 0:
+        return False
+
+    r = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    b = roi[:, :, 2].astype(np.int16)
+
+    core_mask = ((r > 235) & (g > 150) & (b < 145) & (r > g + 10) & (r - b > 70)) | (
+        (r > 246) & (g > 210) & (b > 150)
+    )
+    halo_mask = (r > 185) & (g >= 45) & (g <= 170) & (b < 105) & (r > g + 30)
+
+    core_pixels = int(np.count_nonzero(core_mask))
+    halo_pixels = int(np.count_nonzero(halo_mask))
+    roi_area = float(max(1, roi.shape[0] * roi.shape[1]))
+    core_ratio = float(core_pixels) / roi_area
+
+    return core_pixels >= 4 and halo_pixels >= 2 and core_ratio >= 0.004
+
+
 def is_flickering_flame(
     prev_frame: np.ndarray | None,
     curr_frame: np.ndarray,
@@ -700,11 +737,51 @@ class _ExtinguisherMonitor:
     using Normalized Cross-Correlation + HSV Histogram similarity on any registered ROI.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ref_dir: Path | None = None) -> None:
+        self._ref_dir = ref_dir
+        if self._ref_dir is not None:
+            self._ref_dir.mkdir(parents=True, exist_ok=True)
         self._ref_gray: dict[tuple[str, str], np.ndarray] = {}
         self._ref_hist: dict[tuple[str, str], np.ndarray] = {}
+        self._ref_bbox_sig: dict[tuple[str, str], str] = {}
         self._missing_since: dict[tuple[str, str], float] = {}
         self._lost_notified: dict[tuple[str, str], bool] = {}
+
+    def _ref_path(self, camera_id: str, st_id: str) -> Path | None:
+        if self._ref_dir is None:
+            return None
+        safe_cam = "".join(c if c.isalnum() or c in "-_" else "_" for c in camera_id)
+        safe_st = "".join(c if c.isalnum() or c in "-_" else "_" for c in st_id)
+        return self._ref_dir / f"{safe_cam}_{safe_st}.npz"
+
+    def _load_ref(self, camera_id: str, st_id: str, bbox_sig: str) -> bool:
+        ekey = (camera_id, st_id)
+        if ekey in self._ref_gray and self._ref_bbox_sig.get(ekey) == bbox_sig:
+            return True
+        path = self._ref_path(camera_id, st_id)
+        if path is not None and path.exists():
+            try:
+                data = np.load(path)
+                if str(data["bbox_sig"].item()) == bbox_sig:
+                    self._ref_gray[ekey] = data["gray"]
+                    self._ref_hist[ekey] = data["hist"]
+                    self._ref_bbox_sig[ekey] = bbox_sig
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _save_ref(self, camera_id: str, st_id: str, bbox_sig: str, gray: np.ndarray, hist: np.ndarray) -> None:
+        ekey = (camera_id, st_id)
+        self._ref_gray[ekey] = gray
+        self._ref_hist[ekey] = hist
+        self._ref_bbox_sig[ekey] = bbox_sig
+        path = self._ref_path(camera_id, st_id)
+        if path is not None:
+            try:
+                np.savez(path, gray=gray, hist=hist, bbox_sig=np.array(bbox_sig))
+            except Exception:
+                pass
 
     @staticmethod
     def _extract_features(roi_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -751,9 +828,9 @@ class _ExtinguisherMonitor:
 
             curr_gray, curr_hist = self._extract_features(roi)
             ekey = (camera_id, st_id)
-            if ekey not in self._ref_gray:
-                self._ref_gray[ekey] = curr_gray
-                self._ref_hist[ekey] = curr_hist
+            bbox_sig = f"{bx1:.4f}_{by1:.4f}_{bx2:.4f}_{by2:.4f}"
+            if not self._load_ref(camera_id, st_id, bbox_sig):
+                self._save_ref(camera_id, st_id, bbox_sig, curr_gray, curr_hist)
                 results.append(
                     {
                         "stationId": st_id,
@@ -812,7 +889,7 @@ class StreamMonitorWorker:
     plus live polygon zone intrusion, ExtinguisherGuard, and Person/Vehicle tracking.
     """
 
-    def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 2) -> None:
+    def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 3) -> None:
         self.alert_interval_sec = alert_interval_sec
         self.required_hits = required_hits
         self._last_alert_at: dict[tuple[str, str], float] = {}
@@ -830,7 +907,7 @@ class StreamMonitorWorker:
             close_up_person_boost=False,
         )
         self._zone_monitor = _ZoneIntrusionMonitor()
-        self._extinguisher_monitor = _ExtinguisherMonitor()
+        self._extinguisher_monitor = _ExtinguisherMonitor(ref_dir=SNAPSHOT_DIR / "extinguisher_refs")
 
     def evaluate_frame_with_temporal_gate(
         self,
@@ -864,10 +941,15 @@ class StreamMonitorWorker:
             self._consecutive_hits[key] = 0
             return False, 0.0, None
 
-        # Require temporal flicker for fire unless YOLO confidence >= 0.85; smoke drifts smoothly at >= 0.55
+        # Post-YOLO physics gate: reject matte red jackets / orange shirt prints lacking a luminous fire core
+        if label == "fire" and not has_luminous_fire_core(frame, bbox):
+            self._consecutive_hits[key] = 0
+            return False, 0.0, None
+
+        # Require temporal flicker for fire unless YOLO confidence >= 0.90; smoke drifts smoothly at >= 0.55
         flicker_ok = (
             (used_yolo and label == "smoke" and confidence >= 0.55)
-            or (used_yolo and confidence >= 0.85)
+            or (used_yolo and confidence >= 0.90)
             or is_flickering_flame(prev, frame, bbox)
         )
         if not flicker_ok:

@@ -175,21 +175,44 @@ def test_temporal_gate_isolates_multiple_cameras() -> None:
 def test_temporal_gate_high_conf_yolo_vs_low_conf_yolo() -> None:
     monitor = StreamMonitorWorker(required_hits=2)
     static_frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    # Place a real flame core + halo inside bbox [0.2..0.5, 0.2..0.5]
+    static_frame[36:90, 64:160] = [230, 100, 15]
+    static_frame[48:78, 84:140] = [255, 195, 30]
     bbox = {"x1": 0.2, "y1": 0.2, "x2": 0.5, "y2": 0.5}
 
-    # Low-confidence YOLO (0.70 < 0.85) on static frame is rejected by flicker check
+    # Low-confidence YOLO (0.70 < 0.90) on static frame is rejected by flicker check
     monitor._yolo = MagicMock(available=True)
     monitor._yolo.detect.return_value = (True, 0.70, bbox, "fire")
     assert monitor.evaluate_frame_with_temporal_gate("cam-y1", static_frame, 0.45)[0] is False
     assert monitor.evaluate_frame_with_temporal_gate("cam-y1", static_frame, 0.45)[0] is False
 
-    # High-confidence YOLO (>= 0.85) confirms after required_hits
+    # High-confidence YOLO (>= 0.90) with real fire core confirms after required_hits
     monitor._yolo.detect.return_value = (True, 0.90, bbox, "fire")
     assert monitor.evaluate_frame_with_temporal_gate("cam-y2", static_frame, 0.45)[0] is False
     confirmed, conf, out_box = monitor.evaluate_frame_with_temporal_gate("cam-y2", static_frame, 0.45)
     assert confirmed is True
     assert conf == 0.90
     assert out_box == bbox
+
+
+@pytest.mark.parametrize(
+    "clothing_rgb",
+    [
+        [195, 55, 55],    # Red puffer jacket
+        [210, 120, 85],   # Orange/peach sweatshirt print
+    ],
+)
+def test_yolo_red_jacket_and_orange_shirt_rejected_even_at_77pct(clothing_rgb: list[int]) -> None:
+    monitor = StreamMonitorWorker(required_hits=2)
+    bbox = {"x1": 0.3, "y1": 0.4, "x2": 0.7, "y2": 0.9}
+    monitor._yolo = MagicMock(available=True)
+    monitor._yolo.detect.return_value = (True, 0.77, bbox, "fire")
+
+    for shift in range(4):
+        frame = np.full((180, 320, 3), 40, dtype=np.uint8)
+        frame[72:162, 96 + shift * 3 : 224 + shift * 3] = clothing_rgb
+        confirmed, _conf, _out = monitor.evaluate_frame_with_temporal_gate("cam-cloth", frame, 0.45)
+        assert confirmed is False
 
 
 # ---------------------------------------------------------------------------
@@ -778,3 +801,30 @@ def test_smoke_detector_runs_independently_when_fire_disabled() -> None:
     assert confirmed is True
     assert conf == 0.62
     assert worker._last_label["cam-smk"] == "smoke"
+
+
+def test_visibility_engine_detects_missing_product_even_after_restart(tmp_path: Path) -> None:
+    station = [
+        {
+            "id": "st-persist",
+            "stationCode": "OBJ-01",
+            "missingThresholdSec": 5.0,
+            "stationBboxJson": {"x1": 0.35, "y1": 0.30, "x2": 0.65, "y2": 0.70},
+        }
+    ]
+    clean = _make_textured_roi_frame((200, 40, 40))
+    removed = _make_occluded_roi_frame()
+
+    # Worker 1 captures reference while product is present
+    mon1 = _ExtinguisherMonitor(ref_dir=tmp_path)
+    assert mon1.evaluate("cam-p", clean, station)[0]["state"] == "VISIBLE"
+
+    # Simulate uvicorn restart with a brand-new _ExtinguisherMonitor while product is ALREADY missing
+    mon2 = _ExtinguisherMonitor(ref_dir=tmp_path)
+    clock = [100.0]
+    with patch("app.worker.stream_monitor.time.monotonic", side_effect=lambda: clock[0]):
+        s1 = mon2.evaluate("cam-p", removed, station)[0]
+        assert s1["state"] == "SUSPECTED_LOST"
+        clock[0] = 107.0
+        s2 = mon2.evaluate("cam-p", removed, station)[0]
+        assert s2["state"] == "VISIBILITY_LOST"
