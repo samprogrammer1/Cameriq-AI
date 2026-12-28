@@ -346,7 +346,9 @@ class _CameraGrabber:
         self._thread.start()
 
     def _run(self) -> None:
-        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
+        os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|loglevel;quiet")
         cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not cap.isOpened():
@@ -375,9 +377,10 @@ class _CameraGrabber:
 class PersistentStreamReader:
     """Maintains a background frame-draining RTSP reader per camera for zero-lag inference."""
 
-    def __init__(self, retry_cooldown_sec: float = 5.0) -> None:
+    def __init__(self, retry_cooldown_sec: float = 10.0) -> None:
         self._grabbers: dict[str, _CameraGrabber] = {}
         self._retry_after: dict[str, float] = {}
+        self._fail_counts: dict[str, int] = {}
         self.retry_cooldown_sec = retry_cooldown_sec
 
     def in_cooldown(self, camera_id: str) -> bool:
@@ -398,19 +401,24 @@ class PersistentStreamReader:
         if failed:
             grabber.stop()
             self._grabbers.pop(camera_id, None)
-            self._retry_after[camera_id] = time.monotonic() + self.retry_cooldown_sec
-            logger.info(
-                "Stream offline/unavailable for camera %s (%s); retrying in %.0fs",
-                camera_id,
-                rtsp_url,
-                self.retry_cooldown_sec,
-            )
+            fails = self._fail_counts.get(camera_id, 0) + 1
+            self._fail_counts[camera_id] = fails
+            backoff = min(30.0, self.retry_cooldown_sec * min(fails, 3))
+            self._retry_after[camera_id] = time.monotonic() + backoff
+            if fails == 1:
+                logger.info(
+                    "Stream offline/unavailable for camera %s (%s); retrying silently in %.0fs",
+                    camera_id,
+                    rtsp_url,
+                    backoff,
+                )
             return None
 
         if bgr is None:
             return None
 
         self._retry_after.pop(camera_id, None)
+        self._fail_counts.pop(camera_id, None)
         resized = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_LINEAR)
         return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
@@ -419,6 +427,7 @@ class PersistentStreamReader:
             grabber.stop()
         self._grabbers.clear()
         self._retry_after.clear()
+        self._fail_counts.clear()
 
 
 async def grab_rgb_frame(rtsp_url: str, width: int = 640, height: int = 360) -> np.ndarray | None:
