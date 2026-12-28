@@ -96,9 +96,13 @@ class YoloOnnxFireDetector:
         return self.session is not None and self.input_name is not None
 
     def detect(
-        self, frame_rgb: np.ndarray, confidence_threshold: float, allow_smoke: bool = False
+        self,
+        frame_rgb: np.ndarray,
+        confidence_threshold: float,
+        allow_smoke: bool = False,
+        allow_fire: bool = True,
     ) -> tuple[bool, float, dict[str, float] | None, str]:
-        if not self.available or frame_rgb.size == 0:
+        if not self.available or frame_rgb.size == 0 or (not allow_fire and not allow_smoke):
             return False, 0.0, None, "fire"
 
         resized = cv2.resize(frame_rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
@@ -115,14 +119,17 @@ class YoloOnnxFireDetector:
         class_scores = preds[:, 4:]
         scores = class_scores.copy()
         for cid, cname in self.class_names.items():
-            if cid < scores.shape[1] and cname.lower() not in ("fire", "smoke"):
+            cl = cname.lower()
+            if cid < scores.shape[1] and cl not in ("fire", "smoke"):
                 scores[:, cid] = 0.0
-            if not allow_smoke and cid < scores.shape[1] and cname.lower() == "smoke":
+            if not allow_fire and cid < scores.shape[1] and cl == "fire":
+                scores[:, cid] = 0.0
+            if not allow_smoke and cid < scores.shape[1] and cl == "smoke":
                 scores[:, cid] = 0.0
 
         best_classes = scores.argmax(axis=1)
         best_scores = scores.max(axis=1)
-        thresh = max(0.40, confidence_threshold)
+        thresh = max(0.48 if allow_smoke and not allow_fire else 0.50, confidence_threshold)
 
         mask = best_scores >= thresh
         if not np.any(mask):
@@ -134,7 +141,7 @@ class YoloOnnxFireDetector:
         label = self.class_names.get(cls_id, "fire").lower()
         if label not in ("fire", "smoke"):
             return False, 0.0, None, "fire"
-        if label == "smoke" and conf < max(0.68, confidence_threshold):
+        if label == "smoke" and conf < max(0.48, confidence_threshold):
             return False, 0.0, None, "fire"
 
         cx, cy, bw, bh = boxes_xywh[idx]
@@ -284,14 +291,15 @@ def detect_fire_in_rgb(
     g = frame[:, :, 1].astype(np.int16)
     b = frame[:, :, 2].astype(np.int16)
 
-    flame_mask = (r > 220) & (g > 110) & (b < 140) & (r > g + 20) & (r - b > 65)
+    # Require genuine luminous yellow-white fire core (rejects red jackets/warm cloth)
+    flame_mask = (r > 235) & (g > 150) & (b < 135) & (r > g + 15) & (r - b > 80)
     halo_mask = (r > 190) & (g >= 50) & (g <= 165) & (b < 95) & (r > g + 35)
 
     flame_ratio = float(flame_mask.mean())
     halo_ratio = float(halo_mask.mean())
 
-    # Sensitive enough for matchstick/burning paper (~0.012% of frame) while requiring an orange-red outer halo
-    if flame_ratio < 0.00012 or halo_ratio < 0.00006:
+    # Sensitive enough for matchstick/burning paper while rejecting large red jackets with tiny glare
+    if flame_ratio < 0.00012 or halo_ratio < 0.00006 or halo_ratio > (flame_ratio * 10.0):
         return False, 0.0, None
 
     ys, xs = np.where(flame_mask | halo_mask)
@@ -830,6 +838,7 @@ class StreamMonitorWorker:
         frame: np.ndarray,
         confidence_threshold: float,
         allow_smoke: bool = False,
+        allow_fire: bool = True,
     ) -> tuple[bool, float, dict[str, float] | None]:
         detected = False
         confidence = 0.0
@@ -838,10 +847,10 @@ class StreamMonitorWorker:
         used_yolo = False
         if self._yolo.available:
             detected, confidence, bbox, label = self._yolo.detect(
-                frame, confidence_threshold, allow_smoke=allow_smoke
+                frame, confidence_threshold, allow_smoke=allow_smoke, allow_fire=allow_fire
             )
             used_yolo = detected
-        if not detected:
+        if not detected and allow_fire:
             detected, confidence, bbox = detect_fire_in_rgb(frame, confidence_threshold)
             label = "fire"
             used_yolo = False
@@ -855,9 +864,14 @@ class StreamMonitorWorker:
             self._consecutive_hits[key] = 0
             return False, 0.0, None
 
-        # Require temporal flicker unless YOLO confidence is very high (>= 0.85)
-        if (not used_yolo or confidence < 0.85) and not is_flickering_flame(prev, frame, bbox):
-            # Static light source / wooden wall / skin -> reset hits
+        # Require temporal flicker for fire unless YOLO confidence >= 0.85; smoke drifts smoothly at >= 0.55
+        flicker_ok = (
+            (used_yolo and label == "smoke" and confidence >= 0.55)
+            or (used_yolo and confidence >= 0.85)
+            or is_flickering_flame(prev, frame, bbox)
+        )
+        if not flicker_ok:
+            # Static light source / red jacket / wooden wall / skin -> reset hits
             self._consecutive_hits[key] = 0
             return False, confidence, None
 
@@ -919,12 +933,14 @@ class StreamMonitorWorker:
         all_zones = monitoring_zones + config_zones
         extinguishers: list[dict] = list(cam.get("extinguishers") or [])
         fire_cfg = next((c for c in configs if c.get("modelSlug") == "fire-detector-v1"), None)
+        smoke_cfg = next((c for c in configs if c.get("modelSlug") == "smoke-detector-v1"), None)
         ext_cfg = next((c for c in configs if c.get("modelSlug") == "extinguisher-guard-v1"), None)
         person_cfg = next((c for c in configs if c.get("modelSlug") == "person-detector-v1"), None)
         vehicle_cfg = next((c for c in configs if c.get("modelSlug") == "vehicle-detector-v1"), None)
         ppe_cfg = next((c for c in configs if c.get("modelSlug") == "ppe-safety-v1"), None)
         if (
             not fire_cfg
+            and not smoke_cfg
             and not all_zones
             and not (extinguishers and configs)
             and not person_cfg
@@ -947,10 +963,18 @@ class StreamMonitorWorker:
             logger.info("Skipping AI on obstructed/blank camera %s", camera_id)
             return
 
-        if fire_cfg:
-            smoke_enabled = any(c.get("modelSlug") == "smoke-detector-v1" for c in configs)
+        if fire_cfg or smoke_cfg:
+            active_fire_cfg = fire_cfg or smoke_cfg
+            assert active_fire_cfg is not None
             await self._run_fire_check(
-                client, headers, camera_id, organization_id, fire_cfg, frame, allow_smoke=smoke_enabled
+                client,
+                headers,
+                camera_id,
+                organization_id,
+                active_fire_cfg,
+                frame,
+                allow_smoke=bool(smoke_cfg),
+                allow_fire=bool(fire_cfg),
             )
 
         if all_zones and configs:
@@ -987,12 +1011,14 @@ class StreamMonitorWorker:
         fire_cfg: dict,
         frame: np.ndarray,
         allow_smoke: bool = False,
+        allow_fire: bool = True,
     ) -> None:
         confirmed, confidence, bbox = self.evaluate_frame_with_temporal_gate(
             camera_id,
             frame,
             float(fire_cfg.get("confidenceThreshold", 0.45)),
             allow_smoke=allow_smoke,
+            allow_fire=allow_fire,
         )
         if not confirmed:
             return

@@ -733,3 +733,48 @@ def test_run_fire_check_respects_cooldown_and_never_spams() -> None:
     live_calls = [c for c in client.post.await_args_list if c.args[0].endswith("/events/worker-live-boxes")]
     assert len(ingest_calls) == 1
     assert len(live_calls) == 2
+
+
+def test_red_jacket_with_glare_never_triggers_fire_even_when_moving() -> None:
+    monitor = StreamMonitorWorker(required_hits=2)
+    monitor._yolo = MagicMock(available=False)
+
+    def make_red_jacket(dx: int) -> np.ndarray:
+        f = np.zeros((180, 320, 3), dtype=np.uint8)
+        # Large red jacket torso
+        f[30:160, 80 + dx : 220 + dx] = [215, 45, 40]
+        # Small bright crease glare on jacket
+        f[60:64, 130 + dx : 136 + dx] = [245, 160, 100]
+        return f
+
+    for i in range(4):
+        confirmed, _conf, _bbox = monitor.evaluate_frame_with_temporal_gate(
+            "cam-jacket", make_red_jacket(i * 5), 0.45
+        )
+        assert confirmed is False
+
+
+def test_smoke_detector_runs_independently_when_fire_disabled() -> None:
+    worker = StreamMonitorWorker(required_hits=2)
+    worker._yolo = MagicMock(available=True)
+    worker._yolo.detect.return_value = (
+        True,
+        0.62,
+        {"x1": 0.2, "y1": 0.2, "x2": 0.6, "y2": 0.6},
+        "smoke",
+    )
+    static_smoke_frame = np.full((180, 320, 3), 140, dtype=np.uint8)
+    # Hit 1
+    assert (
+        worker.evaluate_frame_with_temporal_gate(
+            "cam-smk", static_smoke_frame, 0.45, allow_smoke=True, allow_fire=False
+        )[0]
+        is False
+    )
+    # Hit 2 confirms smoke cleanly
+    confirmed, conf, _bbox = worker.evaluate_frame_with_temporal_gate(
+        "cam-smk", static_smoke_frame, 0.45, allow_smoke=True, allow_fire=False
+    )
+    assert confirmed is True
+    assert conf == 0.62
+    assert worker._last_label["cam-smk"] == "smoke"
