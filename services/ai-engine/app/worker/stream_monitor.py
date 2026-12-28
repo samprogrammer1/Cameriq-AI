@@ -122,7 +122,7 @@ class YoloOnnxFireDetector:
 
         best_classes = scores.argmax(axis=1)
         best_scores = scores.max(axis=1)
-        thresh = max(0.55, confidence_threshold)
+        thresh = max(0.40, confidence_threshold)
 
         mask = best_scores >= thresh
         if not np.any(mask):
@@ -290,8 +290,8 @@ def detect_fire_in_rgb(
     flame_ratio = float(flame_mask.mean())
     halo_ratio = float(halo_mask.mean())
 
-    # Sensitive enough for burning paper (~0.035% of frame) while still requiring an orange-red outer halo
-    if flame_ratio < 0.00035 or halo_ratio < 0.00015:
+    # Sensitive enough for matchstick/burning paper (~0.012% of frame) while requiring an orange-red outer halo
+    if flame_ratio < 0.00012 or halo_ratio < 0.00006:
         return False, 0.0, None
 
     ys, xs = np.where(flame_mask | halo_mask)
@@ -539,6 +539,7 @@ class _ZoneIntrusionMonitor:
 
     def __init__(self) -> None:
         self._bg_sub: dict[str, cv2.BackgroundSubtractorMOG2] = {}
+        self._bg_gray: dict[str, np.ndarray] = {}
         self._warmup: dict[str, int] = {}
         self._hits: dict[tuple[str, str], int] = {}
         self._entered_at: dict[tuple[str, str], float] = {}
@@ -553,17 +554,25 @@ class _ZoneIntrusionMonitor:
             return []
 
         sub = self._bg_sub.get(camera_id)
+        curr_gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
         if sub is None:
             sub = cv2.createBackgroundSubtractorMOG2(
-                history=120, varThreshold=55, detectShadows=False
+                history=120, varThreshold=60, detectShadows=False
             )
             self._bg_sub[camera_id] = sub
+            self._bg_gray[camera_id] = curr_gray
             self._warmup[camera_id] = 0
 
         bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
         fg = sub.apply(bgr)
+        bg_gray = self._bg_gray.get(camera_id)
+        if bg_gray is None or bg_gray.shape != curr_gray.shape:
+            bg_gray = curr_gray
+            self._bg_gray[camera_id] = bg_gray
+
         self._warmup[camera_id] = self._warmup.get(camera_id, 0) + 1
         if self._warmup[camera_id] < 6:
+            self._bg_gray[camera_id] = 0.85 * bg_gray + 0.15 * curr_gray
             return []
 
         kernel = np.ones((5, 5), np.uint8)
@@ -573,6 +582,7 @@ class _ZoneIntrusionMonitor:
         h, w = frame_rgb.shape[:2]
         if (float(np.count_nonzero(fg > 0)) / float(max(1, h * w))) > 0.75:
             # Global lighting/exposure shift across whole frame — not a localized intrusion
+            self._bg_gray[camera_id] = 0.75 * bg_gray + 0.25 * curr_gray
             for z in zones:
                 zid = str(z.get("id") or z.get("name") or "")
                 if zid:
@@ -606,13 +616,19 @@ class _ZoneIntrusionMonitor:
             overlap_mask = (fg > 0) & (zone_mask > 0)
             overlap_pixels = float(np.count_nonzero(overlap_mask))
             overlap_pct = (overlap_pixels / zone_area) * 100.0
-            threshold_pct = max(8.0, min_overlap * 0.4)
+            threshold_pct = max(15.0, min_overlap * 0.6)
             zkey = (camera_id, zone_id)
 
-            if overlap_pct >= threshold_pct:
+            appearance_diff = (
+                float(np.abs(curr_gray[overlap_mask] - bg_gray[overlap_mask]).mean())
+                if overlap_pixels > 0
+                else 0.0
+            )
+
+            if overlap_pct >= threshold_pct and appearance_diff >= 18.0:
                 hits = self._hits.get(zkey, 0) + 1
                 self._hits[zkey] = hits
-                if hits < 2:
+                if hits < 3:
                     continue
                 entered = self._entered_at.setdefault(zkey, now)
                 elapsed = now - entered
@@ -696,7 +712,7 @@ class _ExtinguisherMonitor:
         results: list[dict] = []
 
         for st in extinguishers:
-            bbox = st.get("stationBbox")
+            bbox = st.get("stationBbox") or st.get("stationBboxJson")
             if not isinstance(bbox, dict):
                 continue
             st_id = str(st.get("id") or st.get("stationCode") or "fe")
@@ -779,7 +795,7 @@ class StreamMonitorWorker:
     plus live polygon zone intrusion, ExtinguisherGuard, and Person/Vehicle tracking.
     """
 
-    def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 3) -> None:
+    def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 2) -> None:
         self.alert_interval_sec = alert_interval_sec
         self.required_hits = required_hits
         self._last_alert_at: dict[tuple[str, str], float] = {}
@@ -901,7 +917,7 @@ class StreamMonitorWorker:
         if (
             not fire_cfg
             and not all_zones
-            and not (ext_cfg and extinguishers)
+            and not (extinguishers and configs)
             and not person_cfg
             and not vehicle_cfg
             and not ppe_cfg
@@ -932,9 +948,10 @@ class StreamMonitorWorker:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
             await self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
 
-        if ext_cfg and extinguishers:
+        if extinguishers and configs:
+            effective_ext_cfg = ext_cfg or configs[0]
             await self._run_extinguisher_check(
-                client, headers, camera_id, organization_id, ext_cfg["modelId"], extinguishers, frame
+                client, headers, camera_id, organization_id, effective_ext_cfg["modelId"], extinguishers, frame
             )
 
         if person_cfg and self._coco.available:
@@ -981,12 +998,6 @@ class StreamMonitorWorker:
             return
 
         now = time.monotonic()
-        key = (camera_id, "fire-detector-v1")
-        last_ts = self._last_alert_at.get(key)
-        if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
-            return
-
-        self._last_alert_at[key] = now
         label = self._last_label.get(camera_id, "fire")
         risk_level = "LOW_FLAME" if severity in ("LOW", "MEDIUM") else "DANGER"
         detections = (
@@ -1003,6 +1014,27 @@ class StreamMonitorWorker:
             if bbox
             else []
         )
+
+        if detections:
+            try:
+                await client.post(
+                    f"{settings.api_base_url}/events/worker-live-boxes",
+                    headers=headers,
+                    json={
+                        "organizationId": organization_id,
+                        "cameraId": camera_id,
+                        "detections": detections,
+                    },
+                )
+            except Exception:
+                pass
+
+        key = (camera_id, "fire-detector-v1")
+        last_ts = self._last_alert_at.get(key)
+        if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
+            return
+
+        self._last_alert_at[key] = now
         raw_snap, annotated_snap = await asyncio.to_thread(
             save_rgb_snapshot, frame, camera_id, detections
         )

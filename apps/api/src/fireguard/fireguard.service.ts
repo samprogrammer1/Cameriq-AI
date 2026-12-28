@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateExtinguisherStationDto,
   CreateMonitoringZoneDto,
+  UpdateExtinguisherStationDto,
   UpdateExtinguisherStatusDto,
   UpdateMonitoringZoneDto,
 } from './fireguard.dto';
@@ -156,5 +157,42 @@ export class FireguardService {
         ...(effectiveStatus === ExtinguisherStatus.PRESENT_VISIBLE ? { lastSeenAt: new Date() } : {}),
       },
     });
+  }
+
+  async updateExtinguisherStation(
+    organizationId: string,
+    stationId: string,
+    dto: UpdateExtinguisherStationDto,
+  ) {
+    const station = await this.prisma.extinguisherStation.findFirst({
+      where: { id: stationId, organizationId },
+    });
+    if (!station) throw new NotFoundException('Extinguisher station not found');
+
+    return this.prisma.extinguisherStation.update({
+      where: { id: stationId },
+      data: {
+        ...(dto.siteId !== undefined ? { siteId: dto.siteId } : {}),
+        ...(dto.cameraId !== undefined ? { cameraId: dto.cameraId } : {}),
+        ...(dto.stationCode !== undefined ? { stationCode: dto.stationCode.trim().toUpperCase() } : {}),
+        ...(dto.locationLabel !== undefined ? { locationLabel: dto.locationLabel } : {}),
+        ...(dto.missingThresholdSec !== undefined ? { missingThresholdSec: dto.missingThresholdSec } : {}),
+        ...(dto.stationBbox !== undefined
+          ? { stationBboxJson: dto.stationBbox as Prisma.InputJsonValue }
+          : {}),
+      },
+      include: {
+        camera: { select: { id: true, name: true } },
+        site: { select: { id: true, name: true } },
+      },
+    });
+  }
+
+  async deleteExtinguisherStation(organizationId: string, stationId: string) {
+    const station = await this.prisma.extinguisherStation.findFirst({
+      where: { id: stationId, organizationId },
+    });
+    if (!station) throw new NotFoundException('Extinguisher station not found');
+    await this.prisma.extinguisherStation.delete({ where: { id: stationId } });
   }
 }

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FlameKindling, Plus } from 'lucide-react';
+import { FlameKindling, Pencil, Plus, Trash2 } from 'lucide-react';
 import { CameraLivePreview } from '@/components/camera-live-preview';
 import { PolygonZone, ZoneCanvas } from '@/components/zone-canvas';
 import { apiFetch, ApiError } from '@/lib/api-client';
@@ -17,6 +17,20 @@ interface CameraItem {
   name: string;
 }
 
+interface ExtinguisherStationItem {
+  id: string;
+  siteId?: string;
+  cameraId?: string;
+  stationCode: string;
+  locationLabel: string | null;
+  currentStatus: string;
+  missingThresholdSec: number;
+  sensitivity: string;
+  stationBboxJson?: { x1: number; y1: number; x2: number; y2: number };
+  camera: { id?: string; name: string; streamStatus: string };
+  site: { id?: string; name: string };
+}
+
 interface ExtinguisherResponse {
   summary: {
     registered: number;
@@ -26,20 +40,12 @@ interface ExtinguisherResponse {
     camerasUnavailable: number;
     visualLimitationNote: string;
   };
-  stations: Array<{
-    id: string;
-    stationCode: string;
-    locationLabel: string | null;
-    currentStatus: string;
-    missingThresholdSec: number;
-    sensitivity: string;
-    camera: { name: string; streamStatus: string };
-    site: { name: string };
-  }>;
+  stations: ExtinguisherStationItem[];
 }
 
 export default function ExtinguishersPage() {
   const queryClient = useQueryClient();
+  const [editingStationId, setEditingStationId] = useState<string | null>(null);
   const [stationCode, setStationCode] = useState('');
   const [locationLabel, setLocationLabel] = useState('');
   const [siteId, setSiteId] = useState('');
@@ -98,6 +104,72 @@ export default function ExtinguishersPage() {
     },
     onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to register station'),
   });
+
+  const updateMutation = useMutation({
+    mutationFn: () =>
+      apiFetch(`/fireguard/extinguishers/${editingStationId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          siteId: siteId || sites[0]?.id,
+          cameraId: cameraId || cameras[0]?.id,
+          stationCode,
+          locationLabel: locationLabel || undefined,
+          missingThresholdSec: Math.max(5, Number(missingThresholdSec) || 5),
+          ...(drawnZones[0]?.points && drawnZones[0].points.length >= 3
+            ? { stationBbox: computedBbox }
+            : {}),
+        }),
+      }),
+    onSuccess: () => {
+      setEditingStationId(null);
+      setStationCode('');
+      setLocationLabel('');
+      setDrawnZones([]);
+      setFeedback('Station updated.');
+      queryClient.invalidateQueries({ queryKey: ['extinguisher-stations'] });
+    },
+    onError: (err) => setFeedback(err instanceof ApiError ? err.message : 'Failed to update station'),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => apiFetch(`/fireguard/extinguishers/${id}`, { method: 'DELETE' }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['extinguisher-stations'] }),
+  });
+
+  const startEditStation = (st: ExtinguisherStationItem) => {
+    setEditingStationId(st.id);
+    setStationCode(st.stationCode);
+    setLocationLabel(st.locationLabel ?? '');
+    setSiteId(st.siteId ?? st.site?.id ?? '');
+    setCameraId(st.cameraId ?? st.camera?.id ?? '');
+    setMissingThresholdSec(String(st.missingThresholdSec));
+    if (st.stationBboxJson) {
+      const { x1, y1, x2, y2 } = st.stationBboxJson;
+      setDrawnZones([
+        {
+          name: st.stationCode,
+          points: [
+            { x: x1, y: y1 },
+            { x: x2, y: y1 },
+            { x: x2, y: y2 },
+            { x: x1, y: y2 },
+          ],
+        },
+      ]);
+    } else {
+      setDrawnZones([]);
+    }
+    setFeedback(null);
+  };
+
+  const cancelEdit = () => {
+    setEditingStationId(null);
+    setStationCode('');
+    setLocationLabel('');
+    setDrawnZones([]);
+    setMissingThresholdSec('30');
+    setFeedback(null);
+  };
 
   const summary = data?.summary;
   const stations = data?.stations ?? [];
@@ -217,14 +289,30 @@ export default function ExtinguishersPage() {
               onChangeExclusionZones={() => undefined}
             />
           </div>
-          <button
-            onClick={() => createMutation.mutate()}
-            disabled={!stationCode.trim() || cameras.length === 0 || createMutation.isPending}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
-          >
-            <Plus className="h-4 w-4" />
-            Register Station
-          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={() => (editingStationId ? updateMutation.mutate() : createMutation.mutate())}
+              disabled={
+                !stationCode.trim() ||
+                cameras.length === 0 ||
+                createMutation.isPending ||
+                updateMutation.isPending
+              }
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
+            >
+              <Plus className="h-4 w-4" />
+              {editingStationId ? 'Update Station' : 'Register Station'}
+            </button>
+            {editingStationId && (
+              <button
+                type="button"
+                onClick={cancelEdit}
+                className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:text-[var(--foreground)]"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="space-y-6 lg:col-span-2">
@@ -259,9 +347,27 @@ export default function ExtinguishersPage() {
                       {st.site?.name} · {st.camera?.name} · Missing alert: {st.missingThresholdSec}s
                     </p>
                   </div>
-                  <span className="rounded bg-[var(--border)] px-2.5 py-0.5 text-xs font-medium">
-                    {st.currentStatus}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded bg-[var(--border)] px-2.5 py-0.5 text-xs font-medium">
+                      {st.currentStatus}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => startEditStation(st)}
+                      title="Edit station"
+                      className="rounded border border-[var(--border)] p-1.5 text-blue-400 hover:bg-blue-500/10"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteMutation.mutate(st.id)}
+                      title="Delete station"
+                      className="rounded border border-[var(--border)] p-1.5 text-red-400 hover:bg-red-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

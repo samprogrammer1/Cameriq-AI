@@ -69,12 +69,28 @@ export function CameraLivePreview({
     if (!accessToken || !activeCamId) return;
     const socket = io(`${WS_BASE}/events`, { auth: { token: accessToken } });
 
+    const boxesBySlug = new Map<string, { boxes: DetectionOverlayBox[]; ts: number }>();
+
     socket.on(
       'live.detections',
       (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
-        if (evt.cameraId === activeCamId) {
-          setLiveBoxes(evt.detections ?? []);
+        if (evt.cameraId !== activeCamId) return;
+        const now = Date.now();
+        const incoming = evt.detections ?? [];
+        const grouped = new Map<string, DetectionOverlayBox[]>();
+        for (const d of incoming) {
+          const slug = d.modelSlug || 'default';
+          const list = grouped.get(slug) ?? [];
+          list.push(d);
+          grouped.set(slug, list);
         }
+        for (const [slug, list] of grouped.entries()) {
+          boxesBySlug.set(slug, { boxes: list, ts: now });
+        }
+        for (const [slug, entry] of boxesBySlug.entries()) {
+          if (now - entry.ts > 2500) boxesBySlug.delete(slug);
+        }
+        setLiveBoxes(Array.from(boxesBySlug.values()).flatMap((e) => e.boxes));
       },
     );
 

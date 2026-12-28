@@ -21,6 +21,7 @@ import { PermissionsGuard } from '../rbac/permissions.guard';
 import {
   CreateExtinguisherStationDto,
   CreateMonitoringZoneDto,
+  UpdateExtinguisherStationDto,
   UpdateExtinguisherStatusDto,
   UpdateMonitoringZoneDto,
 } from './fireguard.dto';
@@ -81,6 +82,25 @@ export class FireguardController {
     @Body() dto: CreateExtinguisherStationDto,
   ) {
     return this.fireguardService.createExtinguisherStation(req.user.organizationId, dto);
+  }
+
+  @Patch('extinguishers/:stationId')
+  @RequirePermission(PermissionAction.CONFIGURE_AI)
+  @ApiOperation({ summary: 'Update a registered extinguisher / monitored object station' })
+  updateExtinguisher(
+    @Req() req: { user: JwtUserPayload },
+    @Param('stationId') stationId: string,
+    @Body() dto: UpdateExtinguisherStationDto,
+  ) {
+    return this.fireguardService.updateExtinguisherStation(req.user.organizationId, stationId, dto);
+  }
+
+  @Delete('extinguishers/:stationId')
+  @RequirePermission(PermissionAction.CONFIGURE_AI)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Delete a registered extinguisher / monitored object station' })
+  async deleteExtinguisher(@Req() req: { user: JwtUserPayload }, @Param('stationId') stationId: string) {
+    await this.fireguardService.deleteExtinguisherStation(req.user.organizationId, stationId);
   }
 
   @Patch('extinguishers/:stationId/status')

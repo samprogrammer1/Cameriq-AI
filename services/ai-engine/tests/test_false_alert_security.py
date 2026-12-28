@@ -355,6 +355,19 @@ def test_zone_monitor_rejects_global_lighting_shift() -> None:
     assert mon.evaluate("cam-light-z", bright, zone) == []
 
 
+def test_zone_monitor_rejects_subtle_auto_exposure_flicker() -> None:
+    mon = _ZoneIntrusionMonitor()
+    zone = [{"id": "z1", "name": "Red Zone", "zoneType": "RESTRICTED", "minOverlapPct": 30, "points": [{"x": 0.7, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.5}, {"x": 0.7, "y": 0.5}]}]
+    wall = np.full((180, 320, 3), 90, dtype=np.uint8)
+    for _ in range(10):
+        mon.evaluate("cam-ae", wall.copy(), zone)
+
+    # Subtle +12 brightness shift from webcam auto-exposure on empty wall -> must NOT alert
+    shifted = np.full((180, 320, 3), 102, dtype=np.uint8)
+    for _ in range(5):
+        assert mon.evaluate("cam-ae", shifted.copy(), zone) == []
+
+
 def test_zone_monitor_confirms_sustained_localized_intrusion() -> None:
     mon = _ZoneIntrusionMonitor()
     zone = [{"id": "z1", "name": "Red Zone", "zoneType": "RESTRICTED", "minOverlapPct": 20, "points": [{"x": 0.2, "y": 0.2}, {"x": 0.6, "y": 0.2}, {"x": 0.6, "y": 0.6}, {"x": 0.2, "y": 0.6}]}]
@@ -365,8 +378,9 @@ def test_zone_monitor_confirms_sustained_localized_intrusion() -> None:
 
     intruder = rng.integers(35, 45, size=(180, 320, 3), dtype=np.uint8)
     intruder[40:100, 70:180] = 230
-    assert mon.evaluate("cam-z2", intruder, zone) == []  # hit 1
-    alerts = mon.evaluate("cam-z2", intruder.copy(), zone)     # hit 2
+    assert mon.evaluate("cam-z2", intruder, zone) == []        # hit 1
+    assert mon.evaluate("cam-z2", intruder.copy(), zone) == [] # hit 2
+    alerts = mon.evaluate("cam-z2", intruder.copy(), zone)     # hit 3
     assert len(alerts) == 1
     assert alerts[0]["isDanger"] is True
     assert alerts[0]["zoneId"] == "z1"
@@ -383,6 +397,7 @@ def test_zone_monitor_green_zone_is_non_danger_live_only() -> None:
     walker = rng.integers(35, 45, size=(180, 320, 3), dtype=np.uint8)
     walker[40:100, 70:180] = 230
     mon.evaluate("cam-zg", walker, zone)
+    mon.evaluate("cam-zg", walker.copy(), zone)
     alerts = mon.evaluate("cam-zg", walker.copy(), zone)
     assert len(alerts) == 1
     assert alerts[0]["isDanger"] is False
@@ -714,4 +729,7 @@ def test_run_fire_check_respects_cooldown_and_never_spams() -> None:
             await worker._run_fire_check(client, {}, "cam-f", "org-1", cfg, frame)
 
     asyncio.run(run())
-    assert len(client.post.await_args_list) == 1
+    ingest_calls = [c for c in client.post.await_args_list if c.args[0].endswith("/events/worker-ingest")]
+    live_calls = [c for c in client.post.await_args_list if c.args[0].endswith("/events/worker-live-boxes")]
+    assert len(ingest_calls) == 1
+    assert len(live_calls) == 2

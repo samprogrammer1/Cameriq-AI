@@ -233,13 +233,33 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
       auth: { token: accessToken },
     });
 
+    const boxesByCamSlug = new Map<string, Map<string, { boxes: DetectionOverlayBox[]; ts: number }>>();
+
     socket.on(
       'live.detections',
       (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
         if (!activeRef.current) return;
+        const now = Date.now();
+        const camMap = boxesByCamSlug.get(evt.cameraId) ?? new Map();
+        boxesByCamSlug.set(evt.cameraId, camMap);
+        const incoming = evt.detections ?? [];
+        const grouped = new Map<string, DetectionOverlayBox[]>();
+        for (const d of incoming) {
+          const slug = d.modelSlug || 'default';
+          const list = grouped.get(slug) ?? [];
+          list.push(d);
+          grouped.set(slug, list);
+        }
+        for (const [slug, list] of grouped.entries()) {
+          camMap.set(slug, { boxes: list, ts: now });
+        }
+        for (const [slug, entry] of camMap.entries()) {
+          if (now - entry.ts > 2500) camMap.delete(slug);
+        }
+        const merged = Array.from(camMap.values()).flatMap((e) => e.boxes);
         setLiveBoxesByCamera((prev) => ({
           ...prev,
-          [evt.cameraId]: evt.detections ?? [],
+          [evt.cameraId]: merged,
         }));
       },
     );

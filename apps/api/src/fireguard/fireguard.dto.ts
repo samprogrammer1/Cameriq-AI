@@ -188,3 +188,37 @@ export class UpdateExtinguisherStatusDto {
   @IsBoolean()
   cameraOnline?: boolean;
 }
+
+export class UpdateExtinguisherStationDto {
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsUUID()
+  siteId?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsUUID()
+  cameraId?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  stationCode?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  locationLabel?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsObject()
+  stationBbox?: Record<string, number>;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsInt()
+  @Min(5)
+  missingThresholdSec?: number;
+}
