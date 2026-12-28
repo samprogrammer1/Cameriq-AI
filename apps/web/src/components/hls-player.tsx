@@ -82,9 +82,12 @@ export function HlsPlayer({
           lowLatencyMode: true,
           liveSyncDurationCount: 1,
           liveMaxLatencyDurationCount: 2,
-          maxBufferLength: 2,
+          maxLiveSyncPlaybackRate: 1.5,
+          maxBufferLength: 1,
+          maxMaxBufferLength: 2,
+          backBufferLength: 0,
           manifestLoadingMaxRetry: 8,
-          manifestLoadingRetryDelay: 500,
+          manifestLoadingRetryDelay: 400,
           levelLoadingMaxRetry: 8,
           fragLoadingMaxRetry: 8,
         });
@@ -123,7 +126,6 @@ export function HlsPlayer({
       try {
         pc = new RTCPeerConnection();
         pc.addTransceiver('video', { direction: 'recvonly' });
-        pc.addTransceiver('audio', { direction: 'recvonly' });
 
         pc.ontrack = (evt) => {
           if (cancelled) return;

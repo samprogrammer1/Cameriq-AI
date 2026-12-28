@@ -129,7 +129,7 @@ class YoloOnnxFireDetector:
 
         best_classes = scores.argmax(axis=1)
         best_scores = scores.max(axis=1)
-        thresh = max(0.48 if allow_smoke and not allow_fire else 0.50, confidence_threshold)
+        thresh = max(0.48 if allow_smoke and not allow_fire else 0.62, confidence_threshold)
 
         mask = best_scores >= thresh
         if not np.any(mask):
@@ -340,17 +340,17 @@ def has_luminous_fire_core(
     g = roi[:, :, 1].astype(np.int16)
     b = roi[:, :, 2].astype(np.int16)
 
-    core_mask = ((r > 235) & (g > 150) & (b < 145) & (r > g + 10) & (r - b > 70)) | (
-        (r > 246) & (g > 210) & (b > 150)
+    core_mask = ((r > 240) & (g > 160) & (b < 110) & (r > g + 15) & (r - b > 100)) | (
+        (r > 250) & (g > 225) & (b > 155)
     )
-    halo_mask = (r > 185) & (g >= 45) & (g <= 170) & (b < 105) & (r > g + 30)
+    halo_mask = (r > 195) & (g >= 45) & (g <= 160) & (b < 85) & (r > g + 40)
 
     core_pixels = int(np.count_nonzero(core_mask))
     halo_pixels = int(np.count_nonzero(halo_mask))
     roi_area = float(max(1, roi.shape[0] * roi.shape[1]))
     core_ratio = float(core_pixels) / roi_area
 
-    return core_pixels >= 4 and halo_pixels >= 2 and core_ratio >= 0.004
+    return core_pixels >= 10 and halo_pixels >= 8 and core_ratio >= 0.015
 
 
 def is_flickering_flame(
@@ -393,7 +393,10 @@ class _CameraGrabber:
     def _run(self) -> None:
         os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
         os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
-        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|loglevel;quiet")
+        os.environ.setdefault(
+            "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+            "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0|loglevel;quiet",
+        )
         cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not cap.isOpened():
@@ -1132,7 +1135,7 @@ class StreamMonitorWorker:
             else []
         )
 
-        if detections:
+        if detections and (confidence >= 0.65 or severity in ("HIGH", "CRITICAL")):
             try:
                 await client.post(
                     f"{settings.api_base_url}/events/worker-live-boxes",

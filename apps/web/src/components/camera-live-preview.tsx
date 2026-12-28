@@ -88,11 +88,25 @@ export function CameraLivePreview({
           boxesBySlug.set(slug, { boxes: list, ts: now });
         }
         for (const [slug, entry] of boxesBySlug.entries()) {
-          if (now - entry.ts > 2500) boxesBySlug.delete(slug);
+          if (now - entry.ts > 1200) boxesBySlug.delete(slug);
         }
         setLiveBoxes(Array.from(boxesBySlug.values()).flatMap((e) => e.boxes));
       },
     );
+
+    const expiryTimer = setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      for (const [slug, entry] of boxesBySlug.entries()) {
+        if (now - entry.ts > 1200) {
+          boxesBySlug.delete(slug);
+          changed = true;
+        }
+      }
+      if (changed) {
+        setLiveBoxes(Array.from(boxesBySlug.values()).flatMap((e) => e.boxes));
+      }
+    }, 600);
 
     socket.on(
       'event.created',
@@ -101,12 +115,13 @@ export function CameraLivePreview({
         const dets = evt.metadata?.detections;
         if (dets && dets.length > 0 && dets[0]?.severity !== 'LOW') {
           setAlertBoxes(dets);
-          setTimeout(() => setAlertBoxes([]), 15000);
+          setTimeout(() => setAlertBoxes([]), 2500);
         }
       },
     );
 
     return () => {
+      clearInterval(expiryTimer);
       socket.disconnect();
     };
   }, [accessToken, activeCamId]);

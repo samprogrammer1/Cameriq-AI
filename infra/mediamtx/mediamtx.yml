@@ -5,8 +5,9 @@ rtmp: yes
 rtmpAddress: :1935
 hls: yes
 hlsAddress: :8888
-hlsVariant: fmp4
-hlsSegmentDuration: 1s
+hlsVariant: lowLatency
+hlsSegmentDuration: 500ms
+hlsPartDuration: 200ms
 hlsSegmentCount: 3
 hlsAllowOrigin: '*'
 webrtc: yes

@@ -828,3 +828,18 @@ def test_visibility_engine_detects_missing_product_even_after_restart(tmp_path: 
         clock[0] = 107.0
         s2 = mon2.evaluate("cam-p", removed, station)[0]
         assert s2["state"] == "VISIBILITY_LOST"
+
+
+def test_face_skin_glare_at_59pct_never_triggers_fire() -> None:
+    monitor = StreamMonitorWorker(required_hits=2)
+    bbox = {"x1": 0.45, "y1": 0.25, "x2": 0.65, "y2": 0.45}
+    monitor._yolo = MagicMock(available=True)
+    monitor._yolo.detect.return_value = (True, 0.59, bbox, "fire")
+
+    for shift in range(4):
+        frame = np.full((180, 320, 3), 240, dtype=np.uint8)
+        # Warm skin tone with bright indoor window reflection
+        frame[45:81, 144 + shift : 208 + shift] = [225, 175, 145]
+        frame[50:55, 155 + shift : 165 + shift] = [245, 200, 165]
+        confirmed, _conf, _out = monitor.evaluate_frame_with_temporal_gate("cam-face", frame, 0.45)
+        assert confirmed is False
