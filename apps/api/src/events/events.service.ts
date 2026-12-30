@@ -1,11 +1,12 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { EventStatus, PermissionAction, Prisma } from '@prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PermissionEvaluatorService } from '../rbac/permission-evaluator.service';
-import { IngestDetectionDto, QueryEventsDto, UpdateEventStatusDto } from './events.dto';
+import { AddIncidentCommentDto, IngestDetectionDto, QueryEventsDto, UpdateEventStatusDto } from './events.dto';
 import { EventsGateway } from './events.gateway';
 
 @Injectable()
@@ -24,12 +25,15 @@ export class EventsService {
     });
     if (!camera) throw new NotFoundException('Camera not found in organization');
 
+    const incidentCode = `INC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
     const event = await this.prisma.detectionEvent.create({
       data: {
         organizationId,
         siteId: camera.siteId,
         cameraId: dto.cameraId,
         modelId: dto.modelId,
+        incidentCode,
         eventType: dto.eventType,
         severity: dto.severity,
         confidence: dto.confidence,
@@ -234,5 +238,69 @@ export class EventsService {
       orderBy: { occurredAt: 'desc' },
       take: Math.min(limit, 500),
     });
+  }
+
+  async listIncidentComments(organizationId: string, userId: string, eventId: string) {
+    await this.getEvent(organizationId, userId, eventId);
+    const prismaAny = this.prisma as unknown as Record<string, any>;
+    if (prismaAny.incidentComment?.findMany) {
+      return prismaAny.incidentComment.findMany({
+        where: { organizationId, eventId },
+        orderBy: { createdAt: 'asc' },
+      });
+    }
+    return this.prisma.$queryRawUnsafe(
+      `SELECT id, organization_id as "organizationId", event_id as "eventId", author_id as "authorId", author_name as "authorName", comment, action_type as "actionType", created_at as "createdAt" FROM incident_comments WHERE organization_id = $1 AND event_id = $2 ORDER BY created_at ASC`,
+      organizationId,
+      eventId,
+    );
+  }
+
+  async addIncidentComment(
+    organizationId: string,
+    userId: string,
+    authorName: string,
+    eventId: string,
+    dto: AddIncidentCommentDto,
+  ) {
+    await this.getEvent(organizationId, userId, eventId);
+    const prismaAny = this.prisma as unknown as Record<string, any>;
+    let created: unknown;
+    if (prismaAny.incidentComment?.create) {
+      created = await prismaAny.incidentComment.create({
+        data: {
+          organizationId,
+          eventId,
+          authorId: userId,
+          authorName,
+          comment: dto.comment,
+          actionType: dto.actionType ?? 'COMMENT',
+        },
+      });
+    } else {
+      await this.prisma.$executeRawUnsafe(
+        `INSERT INTO incident_comments (id, organization_id, event_id, author_id, author_name, comment, action_type, created_at) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, NOW())`,
+        organizationId,
+        eventId,
+        userId,
+        authorName,
+        dto.comment,
+        dto.actionType ?? 'COMMENT',
+      );
+      created = { eventId, authorName, comment: dto.comment, actionType: dto.actionType ?? 'COMMENT' };
+    }
+
+    await this.prisma.auditLog.create({
+      data: {
+        organizationId,
+        actorId: userId,
+        action: 'INCIDENT_COMMENT_ADDED',
+        resourceType: 'DETECTION_EVENT',
+        resourceId: eventId,
+        metadata: { actionType: dto.actionType ?? 'COMMENT' },
+      },
+    });
+
+    return created;
   }
 }

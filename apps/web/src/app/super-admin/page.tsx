@@ -4,25 +4,39 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   ArrowLeft,
+  Bell,
   Building2,
   Camera,
   Cpu,
+  CreditCard,
   ExternalLink,
+  FileText,
   LayoutDashboard,
   LogOut,
   Mail,
   Menu,
   Moon,
   Package,
+  Palette,
   Plus,
+  Receipt,
+  Server,
   Shield,
   SlidersHorizontal,
   Sun,
+  Ticket,
+  TrendingUp,
   Users,
+  Video,
   X,
 } from 'lucide-react';
+import { PartnerLogosStrip } from '@/components/branding/PartnerBranding';
+import { ProvisionWizard } from '@/components/super-admin/ProvisionWizard';
+import { SuperAdminPanels } from '@/components/super-admin/SuperAdminPanels';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
+import { BRANDING } from '@/config/branding';
 import { ACTION_META_MAP, FRIENDLY_DASHBOARD_PAGES } from '@/lib/permission-labels';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -151,7 +165,25 @@ interface InquiryItem {
   createdAt: string;
 }
 
-type AdminTab = 'overview' | 'packages' | 'organizations' | 'inquiries' | 'provision' | 'org-access';
+type AdminTab =
+  | 'overview'
+  | 'organizations'
+  | 'inquiries'
+  | 'provision'
+  | 'packages'
+  | 'subscriptions'
+  | 'invoices'
+  | 'revenue'
+  | 'ai-registry'
+  | 'camera-health'
+  | 'infrastructure'
+  | 'notifications'
+  | 'support'
+  | 'admin-roles'
+  | 'audit-logs'
+  | 'branding'
+  | 'platform-settings'
+  | 'org-access';
 
 export default function SuperAdminPage() {
   const queryClient = useQueryClient();
@@ -273,6 +305,18 @@ export default function SuperAdminPage() {
       });
       if (!res.ok) throw new Error('Failed to load inquiries');
       return res.json() as Promise<InquiryItem[]>;
+    },
+  });
+
+  const { data: saOverview } = useQuery({
+    queryKey: ['super-admin-overview', token],
+    enabled: Boolean(token),
+    queryFn: async () => {
+      const res = await fetch(`${API_BASE}/super-admin/overview`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return null;
+      return res.json();
     },
   });
 
@@ -499,7 +543,7 @@ export default function SuperAdminPage() {
               <Shield className="h-6 w-6" />
             </div>
             <div>
-              <h1 className="text-xl font-bold tracking-tight">Cameriq AI — Super Admin</h1>
+              <h1 className="text-xl font-bold tracking-tight">SBC × NOVYX — Super Admin Console</h1>
               <p className="text-xs text-[var(--muted)]">
                 Provider Console for Packages, Clients &amp; AI Permissions
               </p>
@@ -549,10 +593,13 @@ export default function SuperAdminPage() {
             </button>
           </form>
 
-          <div className="mt-5 text-center text-xs text-[var(--muted)]">
-            <Link href="/" className="text-[var(--accent)] hover:underline">
-              Back to Cameriq AI Landing Page
-            </Link>
+          <div className="mt-5 space-y-3 text-center text-xs text-[var(--muted)]">
+            <PartnerLogosStrip compact />
+            <div>
+              <Link href="/" className="text-[var(--accent)] hover:underline">
+                Back to {BRANDING.productName} Landing Page
+              </Link>
+            </div>
           </div>
         </div>
       </div>
@@ -563,18 +610,54 @@ export default function SuperAdminPage() {
   const totalUsersUsed = orgs.reduce((acc, o) => acc + o._count.users, 0);
   const newInquiriesCount = inquiries.filter((i) => i.status === 'NEW').length;
 
-  const navItems: Array<{
-    id: AdminTab;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-    badge?: number;
+  const navGroups: Array<{
+    title: string;
+    items: Array<{
+      id: AdminTab;
+      label: string;
+      icon: React.ComponentType<{ className?: string }>;
+      badge?: number;
+    }>;
   }> = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'packages', label: 'Packages & Pricing', icon: Package },
-    { id: 'organizations', label: 'Client Organizations', icon: Building2 },
-    { id: 'inquiries', label: 'Demo Inquiries', icon: Mail, badge: newInquiriesCount },
-    { id: 'provision', label: 'Provision Client', icon: Plus },
+    {
+      title: 'Main',
+      items: [
+        { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+        { id: 'organizations', label: 'Client Organizations', icon: Building2 },
+        { id: 'inquiries', label: 'Demo Inquiries', icon: Mail, badge: newInquiriesCount },
+        { id: 'provision', label: 'Provision Client', icon: Plus },
+      ],
+    },
+    {
+      title: 'Commercial',
+      items: [
+        { id: 'packages', label: 'Packages & Pricing', icon: Package },
+        { id: 'subscriptions', label: 'Subscriptions & Renewals', icon: CreditCard },
+        { id: 'invoices', label: 'Invoices & Payments', icon: Receipt },
+        { id: 'revenue', label: 'Revenue Analytics', icon: TrendingUp },
+      ],
+    },
+    {
+      title: 'Platform',
+      items: [
+        { id: 'ai-registry', label: 'AI Model Registry', icon: Cpu },
+        { id: 'camera-health', label: 'Camera & Stream Health', icon: Video },
+        { id: 'infrastructure', label: 'Infrastructure Monitoring', icon: Server },
+        { id: 'notifications', label: 'Notification Center', icon: Bell },
+        { id: 'support', label: 'Support Center', icon: Ticket },
+      ],
+    },
+    {
+      title: 'Security',
+      items: [
+        { id: 'admin-roles', label: 'Admin Roles & Permissions', icon: Shield },
+        { id: 'audit-logs', label: 'Audit Logs', icon: FileText },
+        { id: 'branding', label: 'Branding & White Label', icon: Palette },
+        { id: 'platform-settings', label: 'Platform Settings', icon: SlidersHorizontal },
+      ],
+    },
   ];
+  const navItems = navGroups.flatMap((g) => g.items);
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
@@ -590,7 +673,7 @@ export default function SuperAdminPage() {
               <Shield className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-sm font-bold leading-tight">Cameriq AI</p>
+              <p className="text-sm font-bold leading-tight">{BRANDING.productName}</p>
               <p className="text-[11px] font-medium text-[var(--accent)]">Super Admin Console</p>
             </div>
           </div>
@@ -603,37 +686,41 @@ export default function SuperAdminPage() {
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 px-3 py-4">
-          <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
-            Provider Platform
-          </p>
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setActiveTab(item.id);
-                  setMobileMenuOpen(false);
-                }}
-                className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                  active
-                    ? 'bg-[var(--accent)]/10 text-[var(--accent)]'
-                    : 'text-[var(--muted)] hover:bg-[var(--border)]/30 hover:text-[var(--text)]'
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                <span className="flex-1 text-left">{item.label}</span>
-                {item.badge !== undefined && item.badge > 0 && (
-                  <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-bold text-white">
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+        <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-4">
+          {navGroups.map((group) => (
+            <div key={group.title} className="space-y-1">
+              <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                {group.title}
+              </p>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                      active
+                        ? 'bg-[var(--accent)]/10 text-[var(--accent)]'
+                        : 'text-[var(--muted)] hover:bg-[var(--border)]/30 hover:text-[var(--text)]'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="flex-1 truncate text-left">{item.label}</span>
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[10px] font-bold text-white">
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="border-t border-[var(--border)] p-3 space-y-1.5">
@@ -713,37 +800,52 @@ export default function SuperAdminPage() {
                       <Building2 className="h-4 w-4" />
                     </div>
                   </div>
-                  <p className="mt-3 text-2xl font-bold">{orgs.length}</p>
+                  <p className="mt-3 text-2xl font-bold">{saOverview?.organizations?.total ?? orgs.length}</p>
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">
+                    Active: {saOverview?.organizations?.active ?? orgs.length} · Trial: {saOverview?.organizations?.trial ?? 0} · Suspended: {saOverview?.organizations?.suspended ?? 0}
+                  </p>
                 </div>
 
                 <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-theme-sm">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[var(--muted)]">Active Packages</span>
+                    <span className="text-xs font-medium text-[var(--muted)]">Monthly Recurring Revenue</span>
                     <div className="rounded-xl bg-purple-500/10 p-2 text-purple-500">
                       <Package className="h-4 w-4" />
                     </div>
                   </div>
-                  <p className="mt-3 text-2xl font-bold">{plans.filter((p) => p.isActive).length}</p>
+                  <p className="mt-3 text-2xl font-bold">
+                    {saOverview?.subscriptions?.currency ?? 'INR'}{' '}
+                    {Number(saOverview?.subscriptions?.mrr ?? 0).toLocaleString()}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">
+                    {saOverview?.subscriptions?.active ?? 0} active subs · {saOverview?.subscriptions?.upcomingRenewals ?? 0} renewals (30d)
+                  </p>
                 </div>
 
                 <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-theme-sm">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[var(--muted)]">Connected Cameras</span>
+                    <span className="text-xs font-medium text-[var(--muted)]">Cameras &amp; Streams</span>
                     <div className="rounded-xl bg-emerald-500/10 p-2 text-emerald-500">
                       <Camera className="h-4 w-4" />
                     </div>
                   </div>
-                  <p className="mt-3 text-2xl font-bold">{totalCamerasUsed}</p>
+                  <p className="mt-3 text-2xl font-bold">{saOverview?.cameras?.total ?? totalCamerasUsed}</p>
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">
+                    Online: {saOverview?.cameras?.online ?? 0} · Offline: {saOverview?.cameras?.offline ?? 0} · AI Active: {saOverview?.cameras?.activeStreams ?? 0}
+                  </p>
                 </div>
 
                 <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-theme-sm">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[var(--muted)]">Total Org Users</span>
+                    <span className="text-xs font-medium text-[var(--muted)]">AI Events (24h)</span>
                     <div className="rounded-xl bg-amber-500/10 p-2 text-amber-500">
-                      <Users className="h-4 w-4" />
+                      <Activity className="h-4 w-4" />
                     </div>
                   </div>
-                  <p className="mt-3 text-2xl font-bold">{totalUsersUsed}</p>
+                  <p className="mt-3 text-2xl font-bold">{saOverview?.events?.last24h ?? 0}</p>
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">
+                    Critical (24h): {saOverview?.events?.critical24h ?? 0} · Total: {saOverview?.events?.total ?? 0}
+                  </p>
                 </div>
               </div>
 
@@ -1052,8 +1154,39 @@ export default function SuperAdminPage() {
             </div>
           )}
 
-          {/* PROVISION CLIENT TAB */}
-          {activeTab === 'provision' && (
+          {/* PROVISION CLIENT WIZARD (8-STEP) */}
+          {activeTab === 'provision' && token && (
+            <ProvisionWizard
+              token={token}
+              plans={plans}
+              onSuccess={(msg) => {
+                queryClient.invalidateQueries({ queryKey: ['super-admin-orgs'] });
+                queryClient.invalidateQueries({ queryKey: ['super-admin-overview'] });
+                setMessage(msg);
+                setActiveTab('organizations');
+              }}
+            />
+          )}
+
+          {/* COMMERCIAL, PLATFORM & SECURITY PANELS */}
+          {[
+            'subscriptions',
+            'invoices',
+            'revenue',
+            'ai-registry',
+            'camera-health',
+            'infrastructure',
+            'notifications',
+            'support',
+            'admin-roles',
+            'audit-logs',
+            'branding',
+            'platform-settings',
+          ].includes(activeTab) &&
+            token && <SuperAdminPanels tab={activeTab} token={token} orgs={orgs} />}
+
+          {/* LEGACY PROVISION FORM REPLACED BY 8-STEP WIZARD */}
+          {false && activeTab === 'provision' && (
             <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-theme-sm">
               <h2 className="mb-1 text-lg font-bold">Provision New Client Organization</h2>
               <p className="mb-5 text-xs text-[var(--muted)]">
@@ -1721,7 +1854,7 @@ export default function SuperAdminPage() {
       <ConfirmModal
         open={confirmLogout}
         title="Sign out of Super Admin Console?"
-        description="You will be signed out of the Cameriq AI provider console."
+        description="You will be signed out of the SBC × NOVYX — Super Admin Console."
         confirmLabel="Yes, Sign Out"
         variant="danger"
         onCancel={() => setConfirmLogout(false)}

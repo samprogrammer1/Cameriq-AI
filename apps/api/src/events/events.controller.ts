@@ -19,6 +19,7 @@ import { RequirePermission } from '../rbac/permissions.decorator';
 import { PermissionsGuard } from '../rbac/permissions.guard';
 import { SuperAdminGuard } from '../super-admin/super-admin.guard';
 import {
+  AddIncidentCommentDto,
   IngestDetectionDto,
   QueryEventsDto,
   UpdateEventStatusDto,
@@ -124,5 +125,31 @@ export class EventsController {
     @Body() dto: UpdateEventStatusDto,
   ) {
     return this.eventsService.updateStatus(req.user.organizationId, req.user.sub, eventId, dto);
+  }
+
+  @Get(':eventId/comments')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List investigation comments and audit notes for an incident' })
+  listComments(@Req() req: { user: JwtUserPayload }, @Param('eventId') eventId: string) {
+    return this.eventsService.listIncidentComments(req.user.organizationId, req.user.sub, eventId);
+  }
+
+  @Post(':eventId/comments')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Add an investigation comment or note to an incident' })
+  addComment(
+    @Req() req: { user: JwtUserPayload },
+    @Param('eventId') eventId: string,
+    @Body() dto: AddIncidentCommentDto,
+  ) {
+    return this.eventsService.addIncidentComment(
+      req.user.organizationId,
+      req.user.sub,
+      req.user.email,
+      eventId,
+      dto,
+    );
   }
 }

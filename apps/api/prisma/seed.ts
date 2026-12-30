@@ -83,6 +83,41 @@ const SYSTEM_ROLES: Array<{
     actions: [PermissionAction.VIEW_LIVE, PermissionAction.VIEW_EVENTS, PermissionAction.VIEW_ANALYTICS],
   },
   {
+    slug: 'safety_manager',
+    name: 'Safety Manager',
+    description: 'Manage safety AI modules, events, alerts, and compliance reports',
+    actions: [
+      PermissionAction.VIEW_LIVE,
+      PermissionAction.VIEW_EVENTS,
+      PermissionAction.CONFIGURE_AI,
+      PermissionAction.CONFIGURE_ALERTS,
+      PermissionAction.VIEW_ANALYTICS,
+      PermissionAction.EXPORT_REPORTS,
+    ],
+  },
+  {
+    slug: 'safety_supervisor',
+    name: 'Safety Supervisor',
+    description: 'Monitor safety incidents, live feeds, and triage alerts',
+    actions: [PermissionAction.VIEW_LIVE, PermissionAction.VIEW_EVENTS, PermissionAction.VIEW_ANALYTICS],
+  },
+  {
+    slug: 'security_operator',
+    name: 'Security Operator',
+    description: 'Monitor live streams, recordings, and acknowledge security events',
+    actions: [
+      PermissionAction.VIEW_LIVE,
+      PermissionAction.VIEW_RECORDINGS,
+      PermissionAction.VIEW_EVENTS,
+    ],
+  },
+  {
+    slug: 'auditor',
+    name: 'Auditor',
+    description: 'Read-only access to events, analytics, and compliance reports',
+    actions: [PermissionAction.VIEW_EVENTS, PermissionAction.VIEW_ANALYTICS, PermissionAction.EXPORT_REPORTS],
+  },
+  {
     slug: 'viewer',
     name: 'Viewer',
     description: 'Read-only live view for assigned cameras',

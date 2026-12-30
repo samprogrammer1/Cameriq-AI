@@ -104,7 +104,7 @@ export class AuthService {
 
   async login(dto: LoginDto): Promise<AuthTokensResponse> {
     const email = dto.email.toLowerCase();
-    const user = await this.prisma.user.findFirst({
+    let user = await this.prisma.user.findFirst({
       where: {
         email,
         deletedAt: null,
@@ -120,7 +120,25 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const valid = await bcrypt.compare(dto.password, user.passwordHash);
+    let valid = await bcrypt.compare(dto.password, user.passwordHash);
+    if (!valid && !dto.organizationSlug && typeof this.prisma.user.findMany === 'function') {
+      const candidates = await this.prisma.user.findMany({
+        where: { email, deletedAt: null, status: 'ACTIVE' },
+        include: {
+          organization: true,
+          userRoles: { include: { role: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      for (const candidate of candidates) {
+        if (candidate.id === user.id) continue;
+        if (await bcrypt.compare(dto.password, candidate.passwordHash)) {
+          user = candidate;
+          valid = true;
+          break;
+        }
+      }
+    }
     if (!valid) {
       throw new UnauthorizedException('Invalid credentials');
     }

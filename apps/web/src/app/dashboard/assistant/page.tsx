@@ -73,7 +73,7 @@ export default function AssistantPage() {
             <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent)]/15 text-[var(--accent)]">
               <Bot className="h-6 w-6" />
             </div>
-            <p className="text-base font-semibold text-[var(--text)]">Ask Cameriq AI about your facilities</p>
+            <p className="text-base font-semibold text-[var(--text)]">Ask AI Assistant about your facilities</p>
             <p className="mt-1 max-w-md text-xs text-[var(--muted)]">
               Click any example below or type your own question in the box at the bottom.
             </p>

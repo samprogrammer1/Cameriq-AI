@@ -109,3 +109,14 @@ export class UpdateEventStatusDto {
   @IsUUID()
   assignedTo?: string;
 }
+
+export class AddIncidentCommentDto {
+  @ApiProperty({ example: 'Security team dispatched to Gate 2' })
+  @IsString()
+  comment!: string;
+
+  @ApiProperty({ required: false, default: 'COMMENT' })
+  @IsOptional()
+  @IsString()
+  actionType?: string;
+}

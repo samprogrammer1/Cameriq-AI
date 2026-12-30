@@ -6,6 +6,7 @@ import {
   IsEmail,
   IsEnum,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   Min,
@@ -107,6 +108,55 @@ export class ProvisionOrganizationDto {
   @IsArray()
   @IsString({ each: true })
   allowedPages?: string[];
+
+  @ApiProperty({ required: false, example: 'WS-SUNRISE-01' })
+  @IsOptional()
+  @IsString()
+  workspaceCode?: string;
+
+  @ApiProperty({
+    required: false,
+    enum: ['DRAFT', 'TRIAL', 'ACTIVE', 'SUSPENDED', 'EXPIRED', 'PENDING_PAYMENT'],
+    default: 'ACTIVE',
+  })
+  @IsOptional()
+  @IsString()
+  accountStatus?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsObject()
+  brandingJson?: Record<string, unknown>;
+
+  @ApiProperty({ required: false, default: 25 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  maxStreams?: number;
+
+  @ApiProperty({ required: false, default: 5 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  maxSites?: number;
+
+  @ApiProperty({ required: false, default: 10 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  maxViewers?: number;
+
+  @ApiProperty({ required: false, default: 20 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  aiCapacityFps?: number;
+
+  @ApiProperty({ required: false, default: 14 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  trialDays?: number;
 }
 
 export class UpdateOrgEntitlementsDto {
@@ -345,4 +395,47 @@ export class UpdateInquiryDto {
   @IsOptional()
   @IsString()
   notes?: string;
+}
+
+export class UpdateOrgStatusDto {
+  @ApiProperty({ enum: ['DRAFT', 'TRIAL', 'ACTIVE', 'SUSPENDED', 'EXPIRED', 'PENDING_PAYMENT'] })
+  @IsString()
+  accountStatus!: string;
+}
+
+export class CreateInvoiceDto {
+  @ApiProperty()
+  @IsString()
+  organizationId!: string;
+
+  @ApiProperty({ example: 9999 })
+  @IsInt()
+  @Min(0)
+  amount!: number;
+
+  @ApiProperty({ default: 'INR' })
+  @IsOptional()
+  @IsString()
+  currency?: string;
+
+  @ApiProperty({ default: 'PENDING' })
+  @IsOptional()
+  @IsString()
+  status?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  notes?: string;
+}
+
+export class UpdateTicketStatusDto {
+  @ApiProperty({ enum: ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'] })
+  @IsString()
+  status!: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  assignedTo?: string;
 }

@@ -213,7 +213,12 @@ export class AiModelsService {
     return cameras
       .filter((c) => c.credentials && c.aiConfigs.length > 0)
       .map((c) => {
-        const { rtspUrl } = this.cryptoService.decrypt(c.credentials!);
+        const creds = this.cryptoService.decrypt(c.credentials!);
+        const rtspUrl = this.cryptoService.withAuth(
+          creds.rtspUrl,
+          creds.username,
+          creds.password,
+        );
         return {
           cameraId: c.id,
           organizationId: c.organizationId,

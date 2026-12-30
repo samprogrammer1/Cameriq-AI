@@ -130,7 +130,7 @@ export default function IntegrationsPage() {
             <input
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
-              placeholder="https://erp.company.com/webhooks/cameriq"
+              placeholder="https://erp.company.com/webhooks/cctv-events"
               className="flex-1 rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-sm"
             />
             <button

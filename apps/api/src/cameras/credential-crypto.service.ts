@@ -71,6 +71,20 @@ export class CredentialCryptoService {
     };
   }
 
+  withAuth(rawUrl: string, username?: string | null, password?: string | null): string {
+    if (!username) return rawUrl;
+    try {
+      const parsed = new URL(rawUrl);
+      if (!parsed.username) {
+        parsed.username = username;
+        if (password) parsed.password = password;
+      }
+      return parsed.toString();
+    } catch {
+      return rawUrl;
+    }
+  }
+
   maskUrl(rawUrl: string): string {
     try {
       const parsed = new URL(rawUrl);

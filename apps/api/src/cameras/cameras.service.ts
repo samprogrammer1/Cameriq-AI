@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CameraType, PermissionAction, StreamStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -35,6 +35,21 @@ export class CamerasService {
     });
     if (!site) {
       throw new NotFoundException('Site not found in organization');
+    }
+
+    const sub = await this.prisma.subscription.findFirst({
+      where: { organizationId },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (sub) {
+      const currentCount = await this.prisma.camera.count({
+        where: { organizationId, deletedAt: null },
+      });
+      if (currentCount >= sub.maxCameras) {
+        throw new ForbiddenException(
+          `Camera capacity limit reached (${sub.maxCameras} cameras allowed on your plan).`,
+        );
+      }
     }
 
     const parsedUrl = await this.ssrfGuard.validateCameraUrl(dto.rtspUrl);
@@ -236,7 +251,8 @@ export class CamerasService {
     let rtspUrl: string | undefined;
     if (cam.credentials) {
       try {
-        rtspUrl = this.cryptoService.decrypt(cam.credentials).rtspUrl;
+        const creds = this.cryptoService.decrypt(cam.credentials);
+        rtspUrl = this.cryptoService.withAuth(creds.rtspUrl, creds.username, creds.password);
       } catch {
         rtspUrl = undefined;
       }

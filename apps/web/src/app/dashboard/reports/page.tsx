@@ -2,7 +2,9 @@
 
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { FileBarChart } from 'lucide-react';
+import { Download, FileBarChart, Printer } from 'lucide-react';
+import { PartnerLogosStrip } from '@/components/branding/PartnerBranding';
+import { BRANDING } from '@/config/branding';
 import { apiFetch } from '@/lib/api-client';
 
 interface GeneratedReport {
@@ -42,6 +44,31 @@ export default function ReportsPage() {
 
   const report = generateMutation.data;
 
+  const exportCsv = () => {
+    if (!report) return;
+    const rows = [
+      ['Report Attribution', BRANDING.reportAttribution],
+      ['Report Type', report.reportType],
+      ['Generated At', new Date(report.generatedAt).toISOString()],
+      ['Verified Events', String(report.verifiedMetrics.totalEvents)],
+      ['Critical Incidents', String(report.verifiedMetrics.criticalIncidents)],
+      ['Authorized Cameras', String(report.verifiedMetrics.authorizedCamerasCount)],
+      [],
+      ['Camera Name', 'Event Count'],
+      ...(report.verifiedMetrics.cameraBreakdown ?? []).map((c) => [c.cameraName, String(c.count)]),
+    ];
+    const csv = rows
+      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `sbc-novyx-${report.reportType.toLowerCase()}-report.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -77,11 +104,37 @@ export default function ReportsPage() {
 
       {report && (
         <div className="space-y-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6">
-          <div className="flex items-center justify-between border-b border-[var(--border)] pb-3">
-            <h2 className="font-semibold">{report.reportType} Report</h2>
-            <span className="text-xs text-[var(--muted)]">
-              {new Date(report.generatedAt).toLocaleString()}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-4">
+            <div>
+              <h2 className="font-semibold">
+                {BRANDING.productName} — {report.reportType} Report
+              </h2>
+              <p className="text-xs text-[var(--muted)]">
+                {BRANDING.reportAttribution} · {new Date(report.generatedAt).toLocaleString()}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 print:hidden">
+              <button
+                type="button"
+                onClick={exportCsv}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Export PDF / Print
+              </button>
+            </div>
+          </div>
+
+          <div className="flex justify-start">
+            <PartnerLogosStrip compact />
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">

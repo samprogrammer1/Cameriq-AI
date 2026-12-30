@@ -1,8 +1,8 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PermissionAction, PermissionResource } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateRoleDto, CreateSiteDto, CreateUserDto, UpdateRoleDto, UpdateUserDto } from './organizations.dto';
+import { CreateRoleDto, CreateSiteDto, CreateSupportTicketDto, CreateUserDto, UpdateRoleDto, UpdateUserDto, UpsertBrandingDto } from './organizations.dto';
 
 @Injectable()
 export class OrganizationsService {
@@ -467,5 +467,146 @@ export class OrganizationsService {
 
       return updatedRole;
     });
+  }
+
+  async listTickets(organizationId: string) {
+    const prismaAny = this.prisma as unknown as Record<string, any>;
+    if (prismaAny.supportTicket?.findMany) {
+      return prismaAny.supportTicket.findMany({
+        where: { organizationId },
+        orderBy: { createdAt: 'desc' },
+      });
+    }
+    return this.prisma.$queryRawUnsafe(
+      `SELECT id, organization_id as "organizationId", created_by as "createdBy", subject, description, priority, status::text as status, assigned_to as "assignedTo", created_at as "createdAt", updated_at as "updatedAt" FROM support_tickets WHERE organization_id = $1 ORDER BY created_at DESC`,
+      organizationId,
+    );
+  }
+
+  async createTicket(organizationId: string, actorId: string, dto: CreateSupportTicketDto) {
+    const prismaAny = this.prisma as unknown as Record<string, any>;
+    if (prismaAny.supportTicket?.create) {
+      return prismaAny.supportTicket.create({
+        data: {
+          organizationId,
+          createdBy: actorId,
+          subject: dto.subject,
+          description: dto.description,
+          priority: dto.priority ?? 'MEDIUM',
+        },
+      });
+    }
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO support_tickets (id, organization_id, created_by, subject, description, priority, status, created_at, updated_at) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'OPEN'::"TicketStatus", NOW(), NOW())`,
+      organizationId,
+      actorId,
+      dto.subject,
+      dto.description,
+      dto.priority ?? 'MEDIUM',
+    );
+    return { subject: dto.subject, priority: dto.priority ?? 'MEDIUM', status: 'OPEN' };
+  }
+
+  private validateBrandImage(dataUrl: string | undefined, label: string) {
+    if (!dataUrl) return;
+    if (/svg/i.test(dataUrl.slice(0, 64)) || dataUrl.toLowerCase().includes('<svg')) {
+      throw new BadRequestException(`${label}: SVG uploads are not permitted for security reasons.`);
+    }
+    const match = /^data:image\/(png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon);base64,([A-Za-z0-9+/=]+)$/.exec(
+      dataUrl,
+    );
+    if (!match) {
+      throw new BadRequestException(`${label}: Only PNG, JPEG, WebP, or ICO images are supported.`);
+    }
+    if (match[2].length > 1_400_000) {
+      throw new BadRequestException(`${label}: File size exceeds 1 MB limit.`);
+    }
+  }
+
+  async getBranding(organizationId: string) {
+    const org = await this.prisma.organization.findFirst({
+      where: { id: organizationId, deletedAt: null },
+      select: { id: true, name: true },
+    });
+    if (!org) throw new NotFoundException('Organization not found');
+
+    const rows = (await this.prisma.$queryRawUnsafe(
+      `SELECT id, organization_id as "organizationId", brand_display_name as "brandDisplayName", brand_short_name as "brandShortName", logo_asset_id as "logoAssetId", logo_data_url as "logoDataUrl", favicon_asset_id as "faviconAssetId", favicon_data_url as "faviconDataUrl", primary_color as "primaryColor", accent_color as "accentColor", updated_at as "updatedAt" FROM organization_branding WHERE organization_id = $1 LIMIT 1`,
+      organizationId,
+    ).catch(() => [])) as Array<Record<string, unknown>>;
+
+    if (rows.length > 0) return rows[0];
+    return {
+      organizationId: org.id,
+      brandDisplayName: org.name,
+      brandShortName: org.name.slice(0, 14),
+      logoAssetId: null,
+      logoDataUrl: null,
+      faviconAssetId: null,
+      faviconDataUrl: null,
+      primaryColor: '#1E3A8A',
+      accentColor: '#2563EB',
+    };
+  }
+
+  async upsertBranding(organizationId: string, actorId: string | null, dto: UpsertBrandingDto) {
+    const org = await this.prisma.organization.findFirst({
+      where: { id: organizationId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!org) throw new NotFoundException('Organization not found');
+
+    this.validateBrandImage(dto.logoDataUrl, 'Main Logo');
+    this.validateBrandImage(dto.faviconDataUrl, 'Favicon');
+
+    const primaryColor = /^#[0-9A-Fa-f]{6}$/.test(dto.primaryColor ?? '') ? dto.primaryColor! : '#1E3A8A';
+    const accentColor = /^#[0-9A-Fa-f]{6}$/.test(dto.accentColor ?? '') ? dto.accentColor! : '#2563EB';
+    const logoAssetId = dto.logoDataUrl ? `asset-logo-${organizationId.slice(0, 8)}` : null;
+    const faviconAssetId = dto.faviconDataUrl ? `asset-fav-${organizationId.slice(0, 8)}` : null;
+
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO organization_branding (id, organization_id, brand_display_name, brand_short_name, logo_asset_id, logo_data_url, favicon_asset_id, favicon_data_url, primary_color, accent_color, updated_by, created_at, updated_at)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+       ON CONFLICT (organization_id) DO UPDATE SET
+         brand_display_name = EXCLUDED.brand_display_name,
+         brand_short_name = EXCLUDED.brand_short_name,
+         logo_asset_id = COALESCE(EXCLUDED.logo_asset_id, organization_branding.logo_asset_id),
+         logo_data_url = COALESCE(EXCLUDED.logo_data_url, organization_branding.logo_data_url),
+         favicon_asset_id = COALESCE(EXCLUDED.favicon_asset_id, organization_branding.favicon_asset_id),
+         favicon_data_url = COALESCE(EXCLUDED.favicon_data_url, organization_branding.favicon_data_url),
+         primary_color = EXCLUDED.primary_color,
+         accent_color = EXCLUDED.accent_color,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      organizationId,
+      dto.brandDisplayName.trim(),
+      dto.brandShortName?.trim() || dto.brandDisplayName.trim().slice(0, 14),
+      logoAssetId,
+      dto.logoDataUrl ?? null,
+      faviconAssetId,
+      dto.faviconDataUrl ?? null,
+      primaryColor,
+      accentColor,
+      actorId,
+    );
+
+    await this.prisma.auditLog.create({
+      data: {
+        organizationId,
+        actorId,
+        action: 'ORGANIZATION_BRANDING_UPDATED',
+        resourceType: 'ORGANIZATION_BRANDING',
+        resourceId: organizationId,
+        metadata: {
+          brandDisplayName: dto.brandDisplayName.trim(),
+          primaryColor,
+          accentColor,
+          hasLogo: Boolean(dto.logoDataUrl),
+          hasFavicon: Boolean(dto.faviconDataUrl),
+        },
+      },
+    });
+
+    return this.getBranding(organizationId);
   }
 }

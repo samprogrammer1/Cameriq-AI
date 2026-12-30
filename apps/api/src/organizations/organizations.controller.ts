@@ -1,11 +1,11 @@
-import { Body, Controller, Get, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Put, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtUserPayload } from '@cameriq/shared-types';
 import { PermissionAction } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RequirePermission } from '../rbac/permissions.decorator';
 import { PermissionsGuard } from '../rbac/permissions.guard';
-import { CreateRoleDto, CreateSiteDto, CreateUserDto, UpdateRoleDto, UpdateUserDto } from './organizations.dto';
+import { CreateRoleDto, CreateSiteDto, CreateSupportTicketDto, CreateUserDto, UpdateRoleDto, UpdateUserDto, UpsertBrandingDto } from './organizations.dto';
 import { OrganizationsService } from './organizations.service';
 
 @ApiTags('Organizations & RBAC')
@@ -88,5 +88,30 @@ export class OrganizationsController {
     @Body() dto: UpdateRoleDto,
   ) {
     return this.orgService.updateRole(req.user.organizationId, req.user.sub, roleId, dto);
+  }
+
+  @Get('tickets')
+  @ApiOperation({ summary: 'List support tickets for the organization' })
+  listTickets(@Req() req: { user: JwtUserPayload }) {
+    return this.orgService.listTickets(req.user.organizationId);
+  }
+
+  @Post('tickets')
+  @ApiOperation({ summary: 'Submit a new support ticket to the platform team' })
+  createTicket(@Req() req: { user: JwtUserPayload }, @Body() dto: CreateSupportTicketDto) {
+    return this.orgService.createTicket(req.user.organizationId, req.user.sub, dto);
+  }
+
+  @Get('branding')
+  @ApiOperation({ summary: 'Get authenticated organization branding configuration' })
+  getBranding(@Req() req: { user: JwtUserPayload }) {
+    return this.orgService.getBranding(req.user.organizationId);
+  }
+
+  @Put('branding')
+  @RequirePermission(PermissionAction.MANAGE_USERS)
+  @ApiOperation({ summary: 'Update authenticated organization branding with audit log' })
+  upsertBranding(@Req() req: { user: JwtUserPayload }, @Body() dto: UpsertBrandingDto) {
+    return this.orgService.upsertBranding(req.user.organizationId, req.user.sub, dto);
   }
 }

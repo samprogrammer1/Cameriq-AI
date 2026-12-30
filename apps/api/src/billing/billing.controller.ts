@@ -24,6 +24,35 @@ class CreateInquiryDto {
   @IsOptional()
   @IsString()
   planCode?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  companyName?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  phone?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  industry?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  sitesCount?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  camerasCount?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  modulesOfInterest?: string[];
 }
 
 @ApiTags('Billing & Observability')
@@ -34,11 +63,23 @@ export class BillingController {
   @Post('billing/inquiries')
   @ApiOperation({ summary: 'Public endpoint: submit a demo or onboarding inquiry from landing page' })
   createInquiry(@Body() dto: CreateInquiryDto) {
+    const extras = [
+      dto.companyName ? `Company: ${dto.companyName.trim()}` : null,
+      dto.phone ? `Phone: ${dto.phone.trim()}` : null,
+      dto.industry ? `Industry: ${dto.industry.trim()}` : null,
+      dto.sitesCount ? `Sites: ${dto.sitesCount.trim()}` : null,
+      dto.camerasCount ? `Cameras: ${dto.camerasCount.trim()}` : null,
+      dto.modulesOfInterest?.length ? `Modules: ${dto.modulesOfInterest.join(', ')}` : null,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const fullMessage = extras ? `${extras}\n\n${dto.message.trim()}` : dto.message.trim();
+
     return this.prisma.demoInquiry.create({
       data: {
         fullName: dto.fullName.trim(),
         email: dto.email.trim().toLowerCase(),
-        message: dto.message.trim(),
+        message: fullMessage,
         planCode: dto.planCode,
       },
     });

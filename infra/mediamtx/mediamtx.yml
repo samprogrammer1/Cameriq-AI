@@ -8,15 +8,30 @@ hlsAddress: :8888
 hlsVariant: lowLatency
 hlsSegmentDuration: 500ms
 hlsPartDuration: 200ms
-hlsSegmentCount: 3
+hlsSegmentCount: 7
 hlsAllowOrigin: '*'
 webrtc: yes
 webrtcAddress: :8889
 webrtcAllowOrigin: '*'
 webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
 webrtcIPsFromInterfaces: yes
+webrtcAdditionalHosts:
+  - 127.0.0.1
 api: yes
 apiAddress: :9997
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+      - action: metrics
+      - action: pprof
 
 paths:
   all_others:

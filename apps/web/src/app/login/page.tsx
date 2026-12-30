@@ -6,8 +6,9 @@ import { useRouter } from 'next/navigation';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { Video } from 'lucide-react';
 import type { AuthTokensResponse } from '@cameriq/shared-types';
+import { PartnerLogosStrip } from '@/components/branding/PartnerBranding';
+import { BRANDING } from '@/config/branding';
 import { apiFetch, ApiError } from '@/lib/api-client';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -47,16 +48,14 @@ export default function LoginPage() {
     <section className="flex min-h-screen items-center justify-center bg-[#F4F7FF] px-4 py-14 dark:bg-[#090E34]">
       <div className="relative mx-auto w-full max-w-[525px] overflow-hidden rounded-lg bg-white px-8 py-14 text-center shadow-[0px_0px_40px_0px_rgba(0,0,0,0.06)] dark:bg-[#1F2A37] sm:px-12 md:px-[60px]">
         <div className="mb-8 text-center">
-          <Link href="/" className="mx-auto inline-flex items-center gap-2.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#3758F9] text-white">
-              <Video className="h-5 w-5" />
-            </div>
-            <span className="text-2xl font-bold tracking-tight text-[#111928] dark:text-white">
-              Cameriq AI
-            </span>
+          <Link href="/" className="inline-block">
+            <PartnerLogosStrip showRoles />
           </Link>
-          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-            Sign in to your organization&apos;s video intelligence console
+          <p className="mt-4 text-sm font-semibold text-[#111928] dark:text-white">
+            {BRANDING.customerTitle}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {BRANDING.productSubtitle}
           </p>
         </div>
 
@@ -98,10 +97,13 @@ export default function LoginPage() {
           </div>
         </form>
 
-        <div className="text-center text-sm text-slate-500 dark:text-slate-400">
-          <Link href="/#packages" className="text-[#3758F9] hover:underline">
-            View Packages &amp; Pricing
-          </Link>
+        <div className="space-y-2 text-center text-sm text-slate-500 dark:text-slate-400">
+          <div>
+            <Link href="/#packages" className="text-[#3758F9] hover:underline">
+              View Packages &amp; Pricing
+            </Link>
+          </div>
+          <p className="text-xs text-slate-400 dark:text-slate-500">{BRANDING.footerText}</p>
         </div>
       </div>
     </section>

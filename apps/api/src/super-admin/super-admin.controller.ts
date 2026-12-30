@@ -8,6 +8,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
@@ -15,12 +16,15 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
+  CreateInvoiceDto,
   CreatePlanDto,
   ProvisionOrganizationDto,
   SuperAdminLoginDto,
   UpdateInquiryDto,
   UpdateOrgEntitlementsDto,
+  UpdateOrgStatusDto,
   UpdatePlanDto,
+  UpdateTicketStatusDto,
 } from './super-admin.dto';
 import { SuperAdminGuard } from './super-admin.guard';
 import { SuperAdminService } from './super-admin.service';
@@ -54,6 +58,94 @@ export class SuperAdminController {
     );
 
     return { accessToken, email: expectedEmail };
+  }
+
+  @Get('overview')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Real-time Super Admin platform overview metrics' })
+  getOverview() {
+    return this.superAdminService.getOverview();
+  }
+
+  @Patch('organizations/:orgId/status')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update organization account status (ACTIVE, TRIAL, SUSPENDED, etc.)' })
+  updateOrgStatus(@Param('orgId') orgId: string, @Body() dto: UpdateOrgStatusDto) {
+    return this.superAdminService.updateOrganizationStatus(orgId, dto.accountStatus);
+  }
+
+  @Get('camera-health')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List all cameras and stream health across organizations' })
+  listCameraHealth() {
+    return this.superAdminService.listCameraHealth();
+  }
+
+  @Get('audit-logs')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List platform-wide audit logs' })
+  listAuditLogs() {
+    return this.superAdminService.listAuditLogs();
+  }
+
+  @Get('ai-registry')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List AI models, versions, and active camera usage' })
+  listAiRegistry() {
+    return this.superAdminService.listAiRegistry();
+  }
+
+  @Get('invoices')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List client invoices' })
+  listInvoices() {
+    return this.superAdminService.listInvoices();
+  }
+
+  @Post('invoices')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create a client invoice' })
+  createInvoice(@Body() dto: CreateInvoiceDto) {
+    return this.superAdminService.createInvoice(dto);
+  }
+
+  @Get('tickets')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List support tickets across organizations' })
+  listTickets() {
+    return this.superAdminService.listTickets();
+  }
+
+  @Patch('tickets/:ticketId')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update support ticket status or assignee' })
+  updateTicket(@Param('ticketId') ticketId: string, @Body() dto: UpdateTicketStatusDto) {
+    return this.superAdminService.updateTicketStatus(ticketId, dto);
+  }
+
+  @Get('organizations/:orgId/branding')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Get client organization branding configuration' })
+  getOrgBranding(@Param('orgId') orgId: string) {
+    return this.superAdminService.getOrgBranding(orgId);
+  }
+
+  @Put('organizations/:orgId/branding')
+  @UseGuards(SuperAdminGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update client organization branding configuration with audit log' })
+  updateOrgBranding(@Param('orgId') orgId: string, @Body() body: Record<string, unknown>) {
+    return this.superAdminService.upsertOrgBranding(orgId, body);
   }
 
   @Get('inquiries')

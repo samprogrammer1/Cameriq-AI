@@ -150,17 +150,44 @@ enum ExtinguisherSensitivity {
   CONSERVATIVE
 }
 
+enum OrganizationAccountStatus {
+  DRAFT
+  TRIAL
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+  PENDING_PAYMENT
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum InvoiceStatus {
+  DRAFT
+  PENDING
+  PAID
+  OVERDUE
+  VOID
+}
+
 model Organization {
-  id             String         @id @default(uuid())
+  id             String                    @id @default(uuid())
   name           String
-  slug           String         @unique
-  industryType   String         @default("general") @map("industry_type")
-  deploymentMode DeploymentMode @default(SELF_HOSTED) @map("deployment_mode")
-  retentionDays  Int            @default(30) @map("retention_days")
-  allowedPages   String[]       @default(["overview", "live", "cameras", "events", "models", "yellow-guard", "extinguishers", "vehicles", "safety", "assistant", "reports", "users", "integrations", "billing", "settings"]) @map("allowed_pages")
-  createdAt      DateTime       @default(now()) @map("created_at")
-  updatedAt      DateTime       @updatedAt @map("updated_at")
-  deletedAt      DateTime?      @map("deleted_at")
+  slug           String                    @unique
+  workspaceCode  String?                   @unique @map("workspace_code")
+  accountStatus  OrganizationAccountStatus @default(ACTIVE) @map("account_status")
+  industryType   String                    @default("general") @map("industry_type")
+  deploymentMode DeploymentMode            @default(SELF_HOSTED) @map("deployment_mode")
+  retentionDays  Int                       @default(30) @map("retention_days")
+  brandingJson   Json                      @default("{}") @map("branding_json")
+  allowedPages   String[]                  @default(["overview", "live", "cameras", "events", "models", "yellow-guard", "extinguishers", "vehicles", "safety", "assistant", "reports", "users", "integrations", "billing", "settings"]) @map("allowed_pages")
+  createdAt      DateTime                  @default(now()) @map("created_at")
+  updatedAt      DateTime                  @updatedAt @map("updated_at")
+  deletedAt      DateTime?                 @map("deleted_at")
 
   sites            Site[]
   buildings        Building[]
@@ -186,6 +213,10 @@ model Organization {
   actionEntitlements OrganizationActionEntitlement[]
   monitoringZones    MonitoringZone[]
   extinguishers      ExtinguisherStation[]
+  incidentComments   IncidentComment[]
+  invoices           Invoice[]
+  supportTickets     SupportTicket[]
+  branding           OrganizationBranding?
 
   @@map("organizations")
 }
@@ -452,12 +483,16 @@ model DetectionEvent {
   severity       EventSeverity @default(MEDIUM)
   confidence     Float
   status         EventStatus   @default(NEW)
-  metadata       Json          @default("{}")
-  assignedTo     String?       @map("assigned_to")
-  acknowledgedBy String?       @map("acknowledged_by")
-  acknowledgedAt DateTime?     @map("acknowledged_at")
-  occurredAt     DateTime      @map("occurred_at")
-  createdAt      DateTime      @default(now()) @map("created_at")
+  metadata        Json          @default("{}")
+  incidentCode    String?       @unique @map("incident_code")
+  assignedTo      String?       @map("assigned_to")
+  acknowledgedBy  String?       @map("acknowledged_by")
+  acknowledgedAt  DateTime?     @map("acknowledged_at")
+  resolvedBy      String?       @map("resolved_by")
+  resolvedAt      DateTime?     @map("resolved_at")
+  resolutionNotes String?       @map("resolution_notes")
+  occurredAt      DateTime      @map("occurred_at")
+  createdAt       DateTime      @default(now()) @map("created_at")
 
   organization     Organization      @relation(fields: [organizationId], references: [id])
   site             Site              @relation(fields: [siteId], references: [id])
@@ -468,6 +503,7 @@ model DetectionEvent {
   recordings       VideoRecording[]
   vehicleMovements VehicleMovement[]
   notifications    Notification[]
+  comments         IncidentComment[]
 
   @@index([organizationId, occurredAt(sort: Desc)])
   @@index([cameraId, occurredAt(sort: Desc)])
@@ -659,9 +695,14 @@ model Subscription {
   planCode           String    @map("plan_code")
   status             String    @default("active")
   maxCameras         Int       @default(10) @map("max_cameras")
+  maxStreams         Int       @default(10) @map("max_streams")
   maxUsers           Int       @default(20) @map("max_users")
+  maxSites           Int       @default(5) @map("max_sites")
+  maxViewers         Int       @default(10) @map("max_viewers")
   maxAiModelsPerCam  Int       @default(4) @map("max_ai_models_per_cam")
+  aiCapacityFps      Int       @default(20) @map("ai_capacity_fps")
   storageGbLimit     Int       @default(100) @map("storage_gb_limit")
+  trialEndsAt        DateTime? @map("trial_ends_at")
   currentPeriodEnd   DateTime? @map("current_period_end")
   externalBillingId  String?   @map("external_billing_id")
   createdAt          DateTime  @default(now()) @map("created_at")
@@ -773,6 +814,7 @@ model ExtinguisherStation {
   locationLabel          String?                 @map("location_label")
   stationBboxJson        Json                    @default("{}") @map("station_bbox_json")
   accessZoneJson         Json                    @default("[]") @map("access_zone_json")
+  referenceImageKey      String?                 @map("reference_image_key")
   missingThresholdSec    Int                     @default(120) @map("missing_threshold_sec")
   visibilityThresholdSec Int                     @default(300) @map("visibility_threshold_sec")
   accessThresholdSec     Int                     @default(180) @map("access_threshold_sec")
@@ -828,4 +870,77 @@ model DemoInquiry {
 
   @@index([status, createdAt(sort: Desc)])
   @@map("demo_inquiries")
+}
+
+model IncidentComment {
+  id             String   @id @default(uuid())
+  organizationId String   @map("organization_id")
+  eventId        String   @map("event_id")
+  authorId       String?  @map("author_id")
+  authorName     String   @map("author_name")
+  comment        String
+  actionType     String   @default("COMMENT") @map("action_type")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  event        DetectionEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, createdAt])
+  @@map("incident_comments")
+}
+
+model Invoice {
+  id             String        @id @default(uuid())
+  organizationId String        @map("organization_id")
+  invoiceNumber  String        @unique @map("invoice_number")
+  amount         Int           @default(0)
+  currency       String        @default("INR")
+  status         InvoiceStatus @default(PENDING)
+  dueDate        DateTime?     @map("due_date")
+  paidAt         DateTime?     @map("paid_at")
+  notes          String?
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt(sort: Desc)])
+  @@map("invoices")
+}
+
+model SupportTicket {
+  id             String       @id @default(uuid())
+  organizationId String       @map("organization_id")
+  createdBy      String       @map("created_by")
+  subject        String
+  description    String
+  priority       String       @default("MEDIUM")
+  status         TicketStatus @default(OPEN)
+  assignedTo     String?      @map("assigned_to")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, createdAt(sort: Desc)])
+  @@map("support_tickets")
+}
+
+model OrganizationBranding {
+  id               String   @id @default(uuid())
+  organizationId   String   @unique @map("organization_id")
+  brandDisplayName String   @map("brand_display_name")
+  brandShortName   String?  @map("brand_short_name")
+  logoAssetId      String?  @map("logo_asset_id")
+  logoDataUrl      String?  @map("logo_data_url")
+  faviconAssetId   String?  @map("favicon_asset_id")
+  faviconDataUrl   String?  @map("favicon_data_url")
+  primaryColor     String   @default("#1E3A8A") @map("primary_color")
+  accentColor      String   @default("#2563EB") @map("accent_color")
+  updatedBy        String?  @map("updated_by")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("organization_branding")
 }

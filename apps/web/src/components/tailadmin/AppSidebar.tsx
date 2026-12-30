@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import type { TenantBranding } from '@/hooks/use-tenant-branding';
 import {
   Activity,
   AlertOctagon,
@@ -12,14 +13,18 @@ import {
   Cpu,
   CreditCard,
   FileBarChart,
+  Flame,
   FlameKindling,
   HardHat,
   LayoutDashboard,
+  LifeBuoy,
+  MapPin,
   Plug,
   Settings,
   Shield,
   ShieldCheck,
   Video,
+  Wind,
   X,
 } from 'lucide-react';
 
@@ -41,19 +46,24 @@ export const NAV_GROUPS: NavGroup[] = [
       { pageKey: 'overview', label: 'Overview', href: '/dashboard', icon: LayoutDashboard },
       { pageKey: 'live', label: 'Live Monitoring', href: '/dashboard/live', requiredActions: ['VIEW_LIVE'], icon: Video },
       { pageKey: 'cameras', label: 'Cameras', href: '/dashboard/cameras', requiredActions: ['VIEW_LIVE', 'CONFIGURE_CAMERA', 'CONFIGURE_AI'], icon: Camera },
+      { pageKey: 'camera-health', label: 'Camera Health', href: '/dashboard/camera-health', requiredActions: ['VIEW_LIVE', 'CONFIGURE_CAMERA'], icon: Activity },
+      { pageKey: 'sites', label: 'Sites & Zones', href: '/dashboard/sites', requiredActions: ['VIEW_LIVE', 'CONFIGURE_CAMERA'], icon: MapPin },
       { pageKey: 'events', label: 'Events & Alerts', href: '/dashboard/events', requiredActions: ['VIEW_EVENTS'], icon: Bell },
     ],
   },
   {
-    title: 'AI Safety & Analytics',
+    title: 'AI Modules',
     items: [
+      { pageKey: 'fire-guard', label: 'Fire Detection', href: '/dashboard/fire-guard', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: Flame },
+      { pageKey: 'smoke-guard', label: 'Smoke Detection', href: '/dashboard/smoke-guard', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: Wind },
+      { pageKey: 'yellow-guard', label: 'Yellow Line / Zone Obstruction', href: '/dashboard/yellow-guard', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: AlertOctagon },
+      { pageKey: 'helmet-guard', label: 'Helmet Detection', href: '/dashboard/helmet-guard', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: HardHat },
+      { pageKey: 'extinguishers', label: 'Fire Extinguisher Visibility', href: '/dashboard/extinguishers', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: FlameKindling },
       { pageKey: 'models', label: 'AI Models', href: '/dashboard/models', requiredActions: ['CONFIGURE_AI', 'VIEW_ANALYTICS', 'VIEW_LIVE'], icon: Cpu },
-      { pageKey: 'yellow-guard', label: 'YellowGuard AI', href: '/dashboard/yellow-guard', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: AlertOctagon },
-      { pageKey: 'extinguishers', label: 'ExtinguisherGuard', href: '/dashboard/extinguishers', requiredActions: ['VIEW_EVENTS', 'CONFIGURE_AI'], icon: FlameKindling },
       { pageKey: 'vehicles', label: 'Vehicle Intelligence', href: '/dashboard/vehicles', requiredActions: ['VIEW_EVENTS', 'VIEW_ANALYTICS'], icon: Car },
       { pageKey: 'safety', label: 'Worker Safety', href: '/dashboard/safety', requiredActions: ['VIEW_EVENTS', 'VIEW_ANALYTICS'], icon: HardHat },
       { pageKey: 'assistant', label: 'AI Assistant', href: '/dashboard/assistant', requiredActions: ['VIEW_ANALYTICS', 'VIEW_EVENTS'], icon: Bot },
-      { pageKey: 'reports', label: 'Reports', href: '/dashboard/reports', requiredActions: ['EXPORT_REPORTS', 'VIEW_ANALYTICS'], icon: FileBarChart },
+      { pageKey: 'reports', label: 'Reports & Analytics', href: '/dashboard/reports', requiredActions: ['EXPORT_REPORTS', 'VIEW_ANALYTICS'], icon: FileBarChart },
     ],
   },
   {
@@ -61,7 +71,8 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { pageKey: 'users', label: 'Users & Permissions', href: '/dashboard/users', requiredActions: ['MANAGE_USERS'], icon: ShieldCheck },
       { pageKey: 'integrations', label: 'Integrations', href: '/dashboard/integrations', requiredActions: ['CONFIGURE_ALERTS', 'MANAGE_USERS'], icon: Plug },
-      { pageKey: 'billing', label: 'Billing', href: '/dashboard/billing', requiredActions: ['MANAGE_USERS'], icon: CreditCard },
+      { pageKey: 'billing', label: 'Subscription & Usage', href: '/dashboard/billing', requiredActions: ['MANAGE_USERS'], icon: CreditCard },
+      { pageKey: 'support', label: 'Support', href: '/dashboard/support', icon: LifeBuoy },
       { pageKey: 'settings', label: 'Settings', href: '/dashboard/settings', requiredActions: ['MANAGE_USERS'], icon: Settings },
     ],
   },
@@ -74,6 +85,23 @@ interface AppSidebarProps {
   allowedPages?: string[];
   userActions?: string[];
   loadingPermissions?: boolean;
+  branding?: TenantBranding;
+}
+
+const PAGE_FALLBACK: Record<string, string> = {
+  'fire-guard': 'models',
+  'smoke-guard': 'models',
+  'helmet-guard': 'safety',
+  'camera-health': 'cameras',
+  sites: 'cameras',
+  support: 'overview',
+};
+
+function isPageAllowed(allowedSet: Set<string> | null, pageKey: string): boolean {
+  if (!allowedSet) return true;
+  if (allowedSet.has(pageKey)) return true;
+  const fallback = PAGE_FALLBACK[pageKey];
+  return fallback ? allowedSet.has(fallback) : false;
 }
 
 export function AppSidebar({
@@ -83,6 +111,7 @@ export function AppSidebar({
   allowedPages,
   userActions,
   loadingPermissions = false,
+  branding,
 }: AppSidebarProps) {
   const pathname = usePathname();
   const allowedSet = allowedPages ? new Set(allowedPages) : null;
@@ -103,15 +132,28 @@ export function AppSidebar({
         } ${mobileOpen ? 'w-[272px] translate-x-0' : '-translate-x-full lg:translate-x-0'}`}
       >
         <div className="flex h-16 items-center justify-between border-b border-[var(--border)] px-5">
-          <Link href="/dashboard" className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-500 text-white shadow-theme-sm">
-              <Activity className="h-5 w-5" />
-            </div>
+          <Link href="/dashboard" className="flex items-center gap-2.5 overflow-hidden">
+            {branding?.logoDataUrl ? (
+              <img
+                src={branding.logoDataUrl}
+                alt={branding.brandDisplayName}
+                className="h-9 w-9 shrink-0 rounded-lg bg-white/95 object-contain p-0.5 shadow-theme-sm"
+              />
+            ) : (
+              <div
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-sm font-bold text-white shadow-theme-sm"
+                style={{ backgroundColor: branding?.primaryColor ?? '#1E3A8A' }}
+              >
+                {(branding?.brandShortName || branding?.brandDisplayName || 'C')[0].toUpperCase()}
+              </div>
+            )}
             {!collapsed && (
-              <div>
-                <span className="text-base font-semibold tracking-tight">Cameriq AI</span>
-                <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted)]">
-                  Video Intelligence
+              <div className="min-w-0">
+                <span className="block truncate text-sm font-semibold tracking-tight">
+                  {branding?.brandDisplayName ?? 'Client Workspace'}
+                </span>
+                <p className="truncate text-[10px] font-medium uppercase tracking-wider text-[var(--muted)]">
+                  CCTV Safety Console
                 </p>
               </div>
             )}
@@ -135,7 +177,7 @@ export function AppSidebar({
           ) : (
             NAV_GROUPS.map((group) => {
               const visibleItems = group.items.filter((item) => {
-                if (allowedSet && !allowedSet.has(item.pageKey)) return false;
+                if (!isPageAllowed(allowedSet, item.pageKey)) return false;
                 if (userActionSet && item.requiredActions && item.requiredActions.length > 0) {
                   return item.requiredActions.some((act) => userActionSet.has(act));
                 }

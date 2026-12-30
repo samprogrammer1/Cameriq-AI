@@ -96,3 +96,52 @@ export class UpdateRoleDto {
   @IsEnum(PermissionAction, { each: true })
   actions?: PermissionAction[];
 }
+
+export class CreateSupportTicketDto {
+  @ApiProperty({ example: 'Camera RTSP feed dropping on Gate 2' })
+  @IsString()
+  @MinLength(3)
+  subject!: string;
+
+  @ApiProperty({ example: 'Stream disconnects every 30 minutes.' })
+  @IsString()
+  @MinLength(5)
+  description!: string;
+
+  @ApiProperty({ enum: ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'], default: 'MEDIUM' })
+  @IsOptional()
+  @IsString()
+  priority?: string;
+}
+
+export class UpsertBrandingDto {
+  @ApiProperty({ example: 'Apex Manufacturing Pvt Ltd' })
+  @IsString()
+  @MinLength(2)
+  brandDisplayName!: string;
+
+  @ApiProperty({ required: false, example: 'APEX' })
+  @IsOptional()
+  @IsString()
+  brandShortName?: string;
+
+  @ApiProperty({ required: false, description: 'Base64 PNG/JPEG/WebP data URL (SVG blocked)' })
+  @IsOptional()
+  @IsString()
+  logoDataUrl?: string;
+
+  @ApiProperty({ required: false, description: 'Base64 PNG/ICO/WebP favicon data URL (SVG blocked)' })
+  @IsOptional()
+  @IsString()
+  faviconDataUrl?: string;
+
+  @ApiProperty({ required: false, example: '#1E3A8A' })
+  @IsOptional()
+  @IsString()
+  primaryColor?: string;
+
+  @ApiProperty({ required: false, example: '#2563EB' })
+  @IsOptional()
+  @IsString()
+  accentColor?: string;
+}

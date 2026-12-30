@@ -5,9 +5,11 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { Lock } from 'lucide-react';
 import { AlarmListener } from '@/components/alarm-listener';
+import { AppFooter } from '@/components/branding/PartnerBranding';
 import { PersistentLiveMonitor } from '@/components/persistent-live-monitor';
 import { AppHeader } from '@/components/tailadmin/AppHeader';
 import { AppSidebar, NAV_GROUPS } from '@/components/tailadmin/AppSidebar';
+import { useTenantBranding } from '@/hooks/use-tenant-branding';
 import { apiFetch } from '@/lib/api-client';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -28,6 +30,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   const hasHydrated = useAuthStore((s) => s.hasHydrated);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const branding = useTenantBranding();
 
   const { data: entitlements, isLoading: entitlementsLoading } = useQuery({
     queryKey: ['org-entitlements'],
@@ -57,7 +60,19 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   const allowedPages = entitlements?.allowedPages;
   const userActions = entitlements?.userActions;
   const currentPageKey = resolvePageKey(pathname);
-  const pageAllowedByOrg = !allowedPages || allowedPages.includes(currentPageKey);
+  const PAGE_FALLBACK: Record<string, string> = {
+    'fire-guard': 'models',
+    'smoke-guard': 'models',
+    'helmet-guard': 'safety',
+    'camera-health': 'cameras',
+    sites: 'cameras',
+    support: 'overview',
+  };
+  const fallbackKey = PAGE_FALLBACK[currentPageKey];
+  const pageAllowedByOrg =
+    !allowedPages ||
+    allowedPages.includes(currentPageKey) ||
+    (fallbackKey ? allowedPages.includes(fallbackKey) : false);
   const requiredActions = REQUIRED_ACTIONS_BY_PAGE.get(currentPageKey);
   const pageAllowedByRole =
     !userActions ||
@@ -83,6 +98,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
         allowedPages={allowedPages}
         userActions={userActions}
         loadingPermissions={entitlementsLoading}
+        branding={branding}
       />
 
       <div className="flex flex-1 flex-col overflow-x-hidden">
@@ -90,6 +106,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           collapsed={collapsed}
           onToggleCollapse={() => setCollapsed((c) => !c)}
           onOpenMobile={() => setMobileOpen(true)}
+          branding={branding}
         />
         <main className="mx-auto w-full max-w-screen-2xl flex-1 p-4 md:p-6">
           <AlarmListener />
@@ -114,6 +131,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
             </div>
           )}
         </main>
+        <AppFooter />
       </div>
     </div>
   );

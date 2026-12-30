@@ -3,20 +3,31 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Bell, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { Bell, HelpCircle, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun } from 'lucide-react';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
+import type { TenantBranding } from '@/hooks/use-tenant-branding';
+import { apiFetch } from '@/lib/api-client';
 import { useAuthStore } from '@/stores/auth-store';
 
 interface AppHeaderProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   onOpenMobile: () => void;
+  branding?: TenantBranding;
 }
 
-export function AppHeader({ collapsed, onToggleCollapse, onOpenMobile }: AppHeaderProps) {
+export function AppHeader({ collapsed, onToggleCollapse, onOpenMobile, branding }: AppHeaderProps) {
   const router = useRouter();
   const { user, theme, toggleTheme, clearAuth } = useAuthStore();
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [selectedSite, setSelectedSite] = useState('all');
+
+  const { data: sites = [] } = useQuery({
+    queryKey: ['org-sites'],
+    enabled: Boolean(user),
+    queryFn: () => apiFetch<Array<{ id: string; name: string }>>('/org/sites').catch(() => []),
+  });
 
   return (
     <>
@@ -53,6 +64,20 @@ export function AppHeader({ collapsed, onToggleCollapse, onOpenMobile }: AppHead
         </div>
 
         <div className="flex items-center gap-2.5">
+          <select
+            value={selectedSite}
+            onChange={(e) => setSelectedSite(e.target.value)}
+            aria-label="Site selector"
+            className="hidden rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs md:block"
+          >
+            <option value="all">All Sites</option>
+            {sites.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+
           <button
             onClick={toggleTheme}
             className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] text-[var(--muted)] hover:bg-[var(--border)]/40"
@@ -69,13 +94,23 @@ export function AppHeader({ collapsed, onToggleCollapse, onOpenMobile }: AppHead
             <Bell className="h-4 w-4" />
           </Link>
 
+          <Link
+            href="/dashboard/support"
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] text-[var(--muted)] hover:bg-[var(--border)]/40"
+            title="Help & Support"
+          >
+            <HelpCircle className="h-4 w-4" />
+          </Link>
+
           <div className="ml-1 flex items-center gap-3 border-l border-[var(--border)] pl-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-full bg-brand-500/15 text-xs font-semibold text-brand-500">
               {(user?.fullName ?? 'U').slice(0, 2).toUpperCase()}
             </div>
             <div className="hidden text-left md:block">
               <p className="text-xs font-semibold leading-tight">{user?.fullName}</p>
-              <p className="text-[11px] text-[var(--muted)]">{user?.organizationName}</p>
+              <p className="text-[11px] text-[var(--muted)]">
+                {branding?.brandDisplayName ?? user?.organizationName}
+              </p>
             </div>
             <button
               onClick={() => setConfirmLogout(true)}
@@ -90,8 +125,8 @@ export function AppHeader({ collapsed, onToggleCollapse, onOpenMobile }: AppHead
 
       <ConfirmModal
         open={confirmLogout}
-        title="Sign out of Cameriq AI?"
-        description="You will be signed out of your organization's video intelligence console and returned to the login screen."
+        title="Sign out of SBC × NOVYX?"
+        description="You will be signed out of your AI-Powered CCTV Monitoring Platform session and returned to the login screen."
         confirmLabel="Yes, Sign Out"
         variant="danger"
         onCancel={() => setConfirmLogout(false)}

@@ -14,7 +14,7 @@ export default function RegisterPage() {
         <h1 className="text-2xl font-bold tracking-tight">Organization Provisioning Only</h1>
         <p className="mt-2 text-sm text-[var(--muted)]">
           Self-serve organization creation is disabled. New client organizations are provisioned directly by the{' '}
-          <strong>Cameriq AI Super Admin</strong> based on your selected package, camera limit, and licensed AI models.
+          <strong>SBC × NOVYX Super Admin</strong> based on your selected package, camera limit, and licensed AI models.
         </p>
 
         <div className="mt-5 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4 text-xs text-[var(--muted)]">

@@ -20,13 +20,38 @@ export class MediaMtxService {
 
   async ensurePathRegistered(streamPath: string, sourceRtspUrl: string): Promise<void> {
     const apiBase = this.configService.get<string>('MEDIAMTX_API_URL', 'http://localhost:9997');
+    const rtspBase = this.configService.get<string>('MEDIAMTX_RTSP_URL', 'rtsp://localhost:8554').replace(/\/+$/, '');
+    const transcodeOnDemand = this.configService.get<string>('MEDIAMTX_TRANSCODE_H264', 'true') !== 'false';
+    const body = JSON.stringify(
+      transcodeOnDemand
+        ? {
+            source: 'publisher',
+            runOnDemand: `ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i "${sourceRtspUrl}" -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 25 -an -f rtsp -rtsp_transport tcp ${rtspBase}/${streamPath}`,
+            runOnDemandRestart: true,
+            runOnDemandStartTimeout: '15s',
+            runOnDemandCloseAfter: '15s',
+          }
+        : {
+            source: sourceRtspUrl,
+            sourceOnDemand: true,
+            rtspTransport: 'tcp',
+          },
+    );
     try {
-      await fetch(`${apiBase}/v3/config/paths/add/${streamPath}`, {
+      const addRes = await fetch(`${apiBase}/v3/config/paths/add/${streamPath}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source: sourceRtspUrl, sourceOnDemand: true }),
+        body,
         signal: AbortSignal.timeout(2000),
       });
+      if (!addRes.ok) {
+        await fetch(`${apiBase}/v3/config/paths/patch/${streamPath}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          signal: AbortSignal.timeout(2000),
+        });
+      }
     } catch {
       this.logger.debug(`MediaMTX path registration skipped for ${streamPath}`);
     }
