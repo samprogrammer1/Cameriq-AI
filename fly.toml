@@ -1,12 +1,17 @@
-app = 'cameriq-ai'
-primary_region = 'bom'
+# fly.toml app configuration file generated for cameriq-ai-white-meadowlark-2129 on 2026-12-30T16:24:39+05:30
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'cameriq-ai-white-meadowlark-2129'
+primary_region = 'sin'
 
 [build]
   dockerfile = 'Dockerfile'
 
 [env]
-  NODE_ENV = 'production'
   API_PORT = '4000'
+  NODE_ENV = 'production'
 
 [http_service]
   internal_port = 4000
@@ -18,5 +23,4 @@ primary_region = 'bom'
 
 [[vm]]
   memory = '512mb'
-  cpu_kind = 'shared'
   cpus = 1

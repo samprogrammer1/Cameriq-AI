@@ -1010,7 +1010,7 @@ class StreamMonitorWorker:
         worker_key = _load_super_admin_secret()
         headers = {"x-super-admin-key": worker_key}
 
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             while self._running:
                 try:
                     resp = await client.get(f"{settings.api_base_url}/ai-models/active-streams", headers=headers)
