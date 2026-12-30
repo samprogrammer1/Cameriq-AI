@@ -332,13 +332,13 @@ export class OrganizationsService {
         },
       });
 
-      for (const perm of permissions) {
-        await tx.rolePermission.create({
-          data: {
+      if (permissions.length > 0) {
+        await tx.rolePermission.createMany({
+          data: permissions.map((perm) => ({
             roleId: role.id,
             permissionId: perm.id,
             scopeLevel: PermissionResource.ORG,
-          },
+          })),
         });
       }
 
@@ -354,7 +354,7 @@ export class OrganizationsService {
       });
 
       return role;
-    });
+    }, { maxWait: 10000, timeout: 25000 });
   }
 
   async updateRole(organizationId: string, actorId: string, roleId: string, dto: UpdateRoleDto) {
@@ -433,25 +433,23 @@ export class OrganizationsService {
 
       if (permissionsToAssign !== null) {
         await tx.rolePermission.deleteMany({ where: { roleId: targetRoleId } });
-        for (const perm of permissionsToAssign) {
-          await tx.rolePermission.create({
-            data: {
+        if (permissionsToAssign.length > 0) {
+          await tx.rolePermission.createMany({
+            data: permissionsToAssign.map((perm) => ({
               roleId: targetRoleId,
               permissionId: perm.id,
               scopeLevel: PermissionResource.ORG,
-            },
+            })),
           });
         }
-      } else if (existing.organizationId === null) {
-        for (const rp of existing.rolePermissions) {
-          await tx.rolePermission.create({
-            data: {
-              roleId: targetRoleId,
-              permissionId: rp.permissionId,
-              scopeLevel: rp.scopeLevel,
-            },
-          });
-        }
+      } else if (existing.organizationId === null && existing.rolePermissions.length > 0) {
+        await tx.rolePermission.createMany({
+          data: existing.rolePermissions.map((rp) => ({
+            roleId: targetRoleId,
+            permissionId: rp.permissionId,
+            scopeLevel: rp.scopeLevel,
+          })),
+        });
       }
 
       await tx.auditLog.create({
@@ -466,7 +464,7 @@ export class OrganizationsService {
       });
 
       return updatedRole;
-    });
+    }, { maxWait: 10000, timeout: 25000 });
   }
 
   async listTickets(organizationId: string) {

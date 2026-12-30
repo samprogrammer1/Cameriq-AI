@@ -677,25 +677,31 @@ export class SuperAdminService {
       if (dto.allowedActions !== undefined) {
         const allowedActionSet = new Set(dto.allowedActions);
         await tx.organizationActionEntitlement.deleteMany({ where: { organizationId: orgId } });
-        for (const action of Object.values(PermissionAction)) {
-          await tx.organizationActionEntitlement.create({
-            data: { organizationId: orgId, action, enabled: allowedActionSet.has(action) },
-          });
-        }
+        await tx.organizationActionEntitlement.createMany({
+          data: Object.values(PermissionAction).map((action) => ({
+            organizationId: orgId,
+            action,
+            enabled: allowedActionSet.has(action),
+          })),
+        });
       }
 
       if (dto.allowedModelSlugs !== undefined) {
         const allModels = await tx.aiModel.findMany({ where: { isActive: true } });
         const allowedModelSet = new Set(dto.allowedModelSlugs);
         await tx.organizationModelEntitlement.deleteMany({ where: { organizationId: orgId } });
-        for (const model of allModels) {
-          await tx.organizationModelEntitlement.create({
-            data: { organizationId: orgId, modelId: model.id, enabled: allowedModelSet.has(model.slug) },
+        if (allModels.length > 0) {
+          await tx.organizationModelEntitlement.createMany({
+            data: allModels.map((model) => ({
+              organizationId: orgId,
+              modelId: model.id,
+              enabled: allowedModelSet.has(model.slug),
+            })),
           });
         }
       }
 
       return updatedSub;
-    });
+    }, { maxWait: 10000, timeout: 25000 });
   }
 }
