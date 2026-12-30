@@ -911,6 +911,44 @@ class StreamMonitorWorker:
         )
         self._zone_monitor = _ZoneIntrusionMonitor()
         self._extinguisher_monitor = _ExtinguisherMonitor(ref_dir=SNAPSHOT_DIR / "extinguisher_refs")
+        self._last_heartbeat_flush: float = 0.0
+        self._camera_online_state: dict[str, bool] = {}
+        self._pending_heartbeats: dict[str, bool] = {}
+        self._heartbeat_state_changed: bool = False
+
+    def _record_camera_heartbeat(self, camera_id: str, online: bool) -> None:
+        prev = self._camera_online_state.get(camera_id)
+        if prev != online:
+            self._camera_online_state[camera_id] = online
+            self._pending_heartbeats[camera_id] = online
+            self._heartbeat_state_changed = True
+        elif online:
+            self._pending_heartbeats[camera_id] = True
+
+    async def _flush_heartbeats(self, client: httpx.AsyncClient, headers: dict[str, str]) -> None:
+        if not self._pending_heartbeats:
+            return
+        now = time.monotonic()
+        if not self._heartbeat_state_changed and (now - self._last_heartbeat_flush) < 25.0:
+            return
+        payload = {
+            "statuses": [
+                {"cameraId": cam_id, "online": is_online}
+                for cam_id, is_online in self._pending_heartbeats.items()
+            ]
+        }
+        try:
+            resp = await client.post(
+                f"{settings.api_base_url}/ai-models/worker-heartbeat",
+                headers=headers,
+                json=payload,
+            )
+            if resp.status_code < 400:
+                self._pending_heartbeats.clear()
+                self._heartbeat_state_changed = False
+                self._last_heartbeat_flush = now
+        except Exception as exc:
+            logger.debug("Worker heartbeat flush error: %s", exc)
 
     def evaluate_frame_with_temporal_gate(
         self,
@@ -980,6 +1018,7 @@ class StreamMonitorWorker:
                         streams = resp.json()
                         for cam in streams:
                             await self._process_camera(client, headers, cam)
+                        await self._flush_heartbeats(client, headers)
                     elif resp.status_code in (401, 403):
                         logger.warning("AI Worker auth rejected (%s) — check SUPER_ADMIN_SECRET", resp.status_code)
                 except Exception as exc:
@@ -1035,13 +1074,17 @@ class StreamMonitorWorker:
             return
 
         if self._reader.in_cooldown(camera_id):
+            self._record_camera_heartbeat(camera_id, False)
             return
 
         frame = await asyncio.to_thread(self._reader.read_rgb, camera_id, rtsp_url)
         if frame is None and not self._reader.in_cooldown(camera_id):
             frame = await grab_rgb_frame(rtsp_url)
         if frame is None:
+            self._record_camera_heartbeat(camera_id, False)
             return
+
+        self._record_camera_heartbeat(camera_id, True)
 
         doctor_report = CameraDoctorAnalyzer().analyze(camera_id, frame)
         if doctor_report.obstruction_detected:

@@ -1,5 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { AiProcessingStatus, Prisma } from '@prisma/client';
+import { AiProcessingStatus, Prisma, StreamStatus } from '@prisma/client';
 import { CredentialCryptoService } from '../cameras/credential-crypto.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { UpsertCameraAiConfigDto } from './ai-models.dto';
@@ -236,5 +236,39 @@ export class AiModelsService {
           extinguishers: c.extinguishers,
         };
       });
+  }
+
+  async syncWorkerHeartbeats(statuses: Array<{ cameraId: string; online: boolean }>) {
+    if (!Array.isArray(statuses) || statuses.length === 0) {
+      return { updated: 0 };
+    }
+
+    const onlineIds = [...new Set(statuses.filter((s) => s.cameraId && s.online).map((s) => s.cameraId))];
+    const offlineIds = [...new Set(statuses.filter((s) => s.cameraId && !s.online).map((s) => s.cameraId))];
+
+    const now = new Date();
+    const ops: Promise<Prisma.BatchPayload>[] = [];
+
+    if (onlineIds.length > 0) {
+      ops.push(
+        this.prisma.camera.updateMany({
+          where: { id: { in: onlineIds }, deletedAt: null },
+          data: { streamStatus: StreamStatus.ONLINE, lastSeenAt: now },
+        }),
+      );
+    }
+
+    if (offlineIds.length > 0) {
+      ops.push(
+        this.prisma.camera.updateMany({
+          where: { id: { in: offlineIds }, deletedAt: null },
+          data: { streamStatus: StreamStatus.OFFLINE },
+        }),
+      );
+    }
+
+    const results = await Promise.all(ops);
+    const updated = results.reduce((sum, r) => sum + r.count, 0);
+    return { updated };
   }
 }

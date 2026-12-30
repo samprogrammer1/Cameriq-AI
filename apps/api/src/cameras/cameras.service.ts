@@ -205,6 +205,41 @@ export class CamerasService {
     ]);
   }
 
+  private isCloudRuntime(): boolean {
+    const mode = this.configService.get<string>('DEPLOYMENT_MODE', 'SELF_HOSTED');
+    return Boolean(
+      process.env.FLY_APP_NAME ||
+        process.env.RAILWAY_ENVIRONMENT ||
+        process.env.RENDER ||
+        mode === 'CLOUD' ||
+        mode === 'HYBRID',
+    );
+  }
+
+  private isEdgeLocalUrl(rawUrl: string): boolean {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.startsWith('127.') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.')
+      ) {
+        return true;
+      }
+      const match = host.match(/^172\.(\d+)\./);
+      if (match) {
+        const secondOctet = Number(match[1]);
+        return secondOctet >= 16 && secondOctet <= 31;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async testConnection(organizationId: string, cameraId: string) {
     const cam = await this.prisma.camera.findFirst({
       where: { id: cameraId, organizationId, deletedAt: null },
@@ -216,6 +251,24 @@ export class CamerasService {
 
     const { rtspUrl } = this.cryptoService.decrypt(cam.credentials);
     await this.ssrfGuard.validateCameraUrl(rtspUrl);
+
+    if (this.isCloudRuntime() && this.isEdgeLocalUrl(rtspUrl)) {
+      const recentlySeen =
+        Boolean(cam.lastSeenAt) && Date.now() - cam.lastSeenAt!.getTime() < 90_000;
+      if (recentlySeen && cam.streamStatus !== StreamStatus.ONLINE) {
+        await this.prisma.camera.update({
+          where: { id: cameraId },
+          data: { streamStatus: StreamStatus.ONLINE },
+        });
+      }
+      return {
+        reachable: recentlySeen || cam.streamStatus === StreamStatus.ONLINE,
+        latencyMs: 0,
+        message: recentlySeen
+          ? 'Verified via Factory PC AI Engine heartbeat'
+          : 'Local/LAN camera — status is synced automatically by the Factory PC AI Engine.',
+      };
+    }
 
     const result = await this.rtspConnector.testConnection(rtspUrl);
 

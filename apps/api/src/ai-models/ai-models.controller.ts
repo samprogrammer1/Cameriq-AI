@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Put, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtUserPayload } from '@cameriq/shared-types';
 import { PermissionAction } from '@prisma/client';
@@ -19,6 +19,13 @@ export class AiModelsController {
   @ApiOperation({ summary: 'Internal AI Worker endpoint: list cameras with active AI configs' })
   getActiveStreamsForWorker() {
     return this.aiModelsService.getActiveStreamsForWorker();
+  }
+
+  @Post('ai-models/worker-heartbeat')
+  @UseGuards(SuperAdminGuard)
+  @ApiOperation({ summary: 'Internal AI Worker endpoint: sync camera ONLINE/OFFLINE heartbeat' })
+  syncWorkerHeartbeat(@Body() body: { statuses?: Array<{ cameraId: string; online: boolean }> }) {
+    return this.aiModelsService.syncWorkerHeartbeats(body?.statuses ?? []);
   }
 
   @Get('ai-models')
