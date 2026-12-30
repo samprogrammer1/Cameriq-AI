@@ -514,21 +514,31 @@ export class SuperAdminService {
         },
       });
 
-      for (const perm of permissions) {
-        await tx.rolePermission.create({
-          data: { roleId: clientRole.id, permissionId: perm.id, scopeLevel: PermissionResource.ORG },
+      if (permissions.length > 0) {
+        await tx.rolePermission.createMany({
+          data: permissions.map((perm) => ({
+            roleId: clientRole.id,
+            permissionId: perm.id,
+            scopeLevel: PermissionResource.ORG,
+          })),
         });
       }
 
-      for (const action of Object.values(PermissionAction)) {
-        await tx.organizationActionEntitlement.create({
-          data: { organizationId: org.id, action, enabled: allowedActionSet.has(action) },
-        });
-      }
+      await tx.organizationActionEntitlement.createMany({
+        data: Object.values(PermissionAction).map((action) => ({
+          organizationId: org.id,
+          action,
+          enabled: allowedActionSet.has(action),
+        })),
+      });
 
-      for (const model of allModels) {
-        await tx.organizationModelEntitlement.create({
-          data: { organizationId: org.id, modelId: model.id, enabled: allowedModelSet.has(model.slug) },
+      if (allModels.length > 0) {
+        await tx.organizationModelEntitlement.createMany({
+          data: allModels.map((model) => ({
+            organizationId: org.id,
+            modelId: model.id,
+            enabled: allowedModelSet.has(model.slug),
+          })),
         });
       }
 
@@ -634,7 +644,7 @@ export class SuperAdminService {
         grantedActions: actions,
         grantedModels,
       };
-    });
+    }, { maxWait: 10000, timeout: 25000 });
   }
 
   async updateEntitlements(orgId: string, dto: UpdateOrgEntitlementsDto) {
