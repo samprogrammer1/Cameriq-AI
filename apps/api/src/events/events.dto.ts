@@ -54,6 +54,11 @@ export class IngestDetectionDto {
   @IsOptional()
   @IsString()
   snapshotKeyAnnotated?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  snapshotBase64?: string;
 }
 
 export class WorkerIngestDetectionDto extends IngestDetectionDto {

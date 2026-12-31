@@ -264,11 +264,11 @@ class YoloOnnxCocoDetector:
         best_classes = class_scores.argmax(axis=1)
         best_scores = class_scores.max(axis=1)
 
-        # Close-up/distant CCTV persons typically score 0.28-0.85 on COCO YOLOv8n
+        # Outdoor/CCTV persons typically score 0.42-0.92 with letterbox; <0.40 is mostly foliage/noise
         thresh = (
-            0.28
+            max(0.42, min(confidence_threshold, 0.50))
             if (self.close_up_person_boost and 0 in target_class_ids)
-            else max(0.40, confidence_threshold)
+            else max(0.42, confidence_threshold)
         )
         cls_mask = np.isin(best_classes, list(target_class_ids)) & (best_scores >= thresh)
         indices = np.where(cls_mask)[0]
@@ -627,6 +627,130 @@ def _prune_old_snapshots(max_files: int = 200, max_age_sec: float = 7 * 86400) -
         pass
 
 
+def _encode_snapshot_base64(snapshot_path: str | None, max_width: int = 768) -> str | None:
+    """Read and resize annotated snapshot JPEG to <= ~100KB base64 for cloud event ingestion."""
+    if not snapshot_path:
+        return None
+    try:
+        import base64
+
+        img = cv2.imread(snapshot_path)
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        if w > max_width:
+            nh = max(1, int(round(h * (max_width / w))))
+            img = cv2.resize(img, (max_width, nh), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if not ok:
+            return None
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _point_in_polygon(px: float, py: float, points: list[dict]) -> bool:
+    inside = False
+    n = len(points)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(points[i].get("x", 0.0)), float(points[i].get("y", 0.0))
+        xj, yj = float(points[j].get("x", 0.0)), float(points[j].get("y", 0.0))
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-9) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _box_in_exclusion(bbox: dict[str, float], exclusion_zones: list[dict]) -> bool:
+    if not exclusion_zones:
+        return False
+    cx = (bbox["x1"] + bbox["x2"]) * 0.5
+    cy = (bbox["y1"] + bbox["y2"]) * 0.5
+    for z in exclusion_zones:
+        pts = z.get("points") if isinstance(z, dict) else None
+        if isinstance(pts, list) and _point_in_polygon(cx, cy, pts):
+            return True
+    return False
+
+
+def _is_valid_person_box(bbox: dict[str, float]) -> bool:
+    bw = max(0.0, bbox["x2"] - bbox["x1"])
+    bh = max(0.0, bbox["y2"] - bbox["y1"])
+    area = bw * bh
+    if area < 0.0020 or area > 0.88:
+        return False
+    aspect = bw / max(1e-5, bh)
+    return 0.14 <= aspect <= 1.35
+
+
+def _bbox_iou(a: dict[str, float], b: dict[str, float]) -> float:
+    ix1 = max(a["x1"], b["x1"])
+    iy1 = max(a["y1"], b["y1"])
+    ix2 = min(a["x2"], b["x2"])
+    iy2 = min(a["y2"], b["y2"])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a["x2"] - a["x1"]) * max(0.0, a["y2"] - a["y1"])
+    area_b = max(0.0, b["x2"] - b["x1"]) * max(0.0, b["y2"] - b["y1"])
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+class _TemporalBoxTracker:
+    """IoU temporal confirmation + EMA smoothing to suppress flickering foliage and jitter."""
+
+    def __init__(self, iou_thresh: float = 0.25, alpha: float = 0.65) -> None:
+        self._iou_thresh = iou_thresh
+        self._alpha = alpha
+        self._tracks: dict[str, list[dict]] = {}
+
+    def update(self, camera_id: str, detections: list[dict], high_conf_pass: float = 0.58) -> list[dict]:
+        prev = self._tracks.get(camera_id, [])
+        now = time.monotonic()
+        prev = [t for t in prev if (now - t["ts"]) < 2.5]
+        used: set[int] = set()
+        next_tracks: list[dict] = []
+        confirmed: list[dict] = []
+
+        for det in detections:
+            box = det["bbox"]
+            best_idx = -1
+            best_iou = 0.0
+            for idx, tr in enumerate(prev):
+                if idx in used:
+                    continue
+                iou = _bbox_iou(box, tr["bbox"])
+                if iou >= self._iou_thresh and iou > best_iou:
+                    best_iou = iou
+                    best_idx = idx
+
+            if best_idx >= 0:
+                used.add(best_idx)
+                tr = prev[best_idx]
+                a = self._alpha
+                pb = tr["bbox"]
+                smooth = {
+                    "x1": round(a * box["x1"] + (1.0 - a) * pb["x1"], 4),
+                    "y1": round(a * box["y1"] + (1.0 - a) * pb["y1"], 4),
+                    "x2": round(a * box["x2"] + (1.0 - a) * pb["x2"], 4),
+                    "y2": round(a * box["y2"] + (1.0 - a) * pb["y2"], 4),
+                }
+                hits = tr["hits"] + 1
+            else:
+                smooth = box
+                hits = 1
+
+            next_tracks.append({"bbox": smooth, "hits": hits, "ts": now})
+            if hits >= 2 or det["confidence"] >= high_conf_pass:
+                confirmed.append({**det, "bbox": smooth})
+
+        self._tracks[camera_id] = next_tracks
+        return confirmed
+
+
 class _ZoneIntrusionMonitor:
     """Detects foreground motion/object occupancy inside configured polygon zones."""
 
@@ -951,6 +1075,7 @@ class StreamMonitorWorker:
         self._camera_online_state: dict[str, bool] = {}
         self._pending_heartbeats: dict[str, bool] = {}
         self._heartbeat_state_changed: bool = False
+        self._person_tracker = _TemporalBoxTracker()
 
     def _record_camera_heartbeat(self, camera_id: str, online: bool) -> None:
         prev = self._camera_online_state.get(camera_id)
@@ -1135,6 +1260,24 @@ class StreamMonitorWorker:
             logger.info("Skipping AI on obstructed/blank camera %s", camera_id)
             return
 
+        exclusion_zones: list[dict] = []
+        for cfg in configs:
+            for ez in cfg.get("exclusionZones") or []:
+                if isinstance(ez, dict) and len(ez.get("points") or []) >= 3:
+                    exclusion_zones.append(ez)
+
+        live_boxes: list[dict] = []
+        verified_persons: list[dict] | None = None
+        if (person_cfg or ppe_cfg) and self._coco.available:
+            p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
+            raw_persons = await asyncio.to_thread(self._coco.detect_classes, frame, {0}, p_thresh)
+            filtered_persons = [
+                h
+                for h in raw_persons
+                if _is_valid_person_box(h["bbox"]) and not _box_in_exclusion(h["bbox"], exclusion_zones)
+            ]
+            verified_persons = self._person_tracker.update(camera_id, filtered_persons)
+
         tasks = []
         if fire_cfg or smoke_cfg:
             active_fire_cfg = fire_cfg or smoke_cfg
@@ -1149,46 +1292,103 @@ class StreamMonitorWorker:
                     frame,
                     allow_smoke=bool(smoke_cfg),
                     allow_fire=bool(fire_cfg),
+                    exclusion_zones=exclusion_zones,
+                    live_boxes_sink=live_boxes,
                 )
             )
 
         if all_zones and configs:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
             tasks.append(
-                self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
+                self._run_zone_check(
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    zone_cfg["modelId"],
+                    all_zones,
+                    frame,
+                    live_boxes_sink=live_boxes,
+                )
             )
 
         if extinguishers and configs:
             effective_ext_cfg = ext_cfg or configs[0]
             tasks.append(
                 self._run_extinguisher_check(
-                    client, headers, camera_id, organization_id, effective_ext_cfg["modelId"], extinguishers, frame
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    effective_ext_cfg["modelId"],
+                    extinguishers,
+                    frame,
+                    live_boxes_sink=live_boxes,
                 )
             )
 
         if person_cfg and self._coco.available:
             tasks.append(
                 self._run_coco_check(
-                    client, headers, camera_id, organization_id, person_cfg, {0}, frame
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    person_cfg,
+                    {0},
+                    frame,
+                    precomputed_hits=verified_persons,
+                    exclusion_zones=exclusion_zones,
+                    live_boxes_sink=live_boxes,
                 )
             )
 
         if vehicle_cfg and self._coco.available:
             tasks.append(
                 self._run_coco_check(
-                    client, headers, camera_id, organization_id, vehicle_cfg, {2, 3, 5, 7}, frame
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    vehicle_cfg,
+                    {2, 3, 5, 7},
+                    frame,
+                    exclusion_zones=exclusion_zones,
+                    live_boxes_sink=live_boxes,
                 )
             )
 
         if ppe_cfg and self._ppe.available:
             tasks.append(
                 self._run_ppe_check(
-                    client, headers, camera_id, organization_id, ppe_cfg, frame
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    ppe_cfg,
+                    frame,
+                    person_boxes=verified_persons,
+                    exclusion_zones=exclusion_zones,
+                    live_boxes_sink=live_boxes,
                 )
             )
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        if person_cfg or vehicle_cfg or ppe_cfg or fire_cfg or smoke_cfg or extinguishers or all_zones:
+            try:
+                await client.post(
+                    f"{settings.api_base_url}/events/worker-live-boxes",
+                    headers=headers,
+                    json={
+                        "organizationId": organization_id,
+                        "cameraId": camera_id,
+                        "detections": live_boxes,
+                    },
+                )
+            except Exception:
+                pass
 
     async def _run_fire_check(
         self,
@@ -1200,6 +1400,8 @@ class StreamMonitorWorker:
         frame: np.ndarray,
         allow_smoke: bool = False,
         allow_fire: bool = True,
+        exclusion_zones: list[dict] | None = None,
+        live_boxes_sink: list[dict] | None = None,
     ) -> None:
         confirmed, confidence, bbox = self.evaluate_frame_with_temporal_gate(
             camera_id,
@@ -1209,6 +1411,8 @@ class StreamMonitorWorker:
             allow_fire=allow_fire,
         )
         if not confirmed:
+            return
+        if bbox and exclusion_zones and _box_in_exclusion(bbox, exclusion_zones):
             return
 
         area_ratio = (
@@ -1239,18 +1443,21 @@ class StreamMonitorWorker:
         )
 
         if detections and (confidence >= 0.65 or severity in ("HIGH", "CRITICAL")):
-            try:
-                await client.post(
-                    f"{settings.api_base_url}/events/worker-live-boxes",
-                    headers=headers,
-                    json={
-                        "organizationId": organization_id,
-                        "cameraId": camera_id,
-                        "detections": detections,
-                    },
-                )
-            except Exception:
-                pass
+            if live_boxes_sink is not None:
+                live_boxes_sink.extend(detections)
+            else:
+                try:
+                    await client.post(
+                        f"{settings.api_base_url}/events/worker-live-boxes",
+                        headers=headers,
+                        json={
+                            "organizationId": organization_id,
+                            "cameraId": camera_id,
+                            "detections": detections,
+                        },
+                    )
+                except Exception:
+                    pass
 
         key = (camera_id, "fire-detector-v1")
         last_ts = self._last_alert_at.get(key)
@@ -1261,6 +1468,7 @@ class StreamMonitorWorker:
         raw_snap, annotated_snap = await asyncio.to_thread(
             save_rgb_snapshot, frame, camera_id, detections
         )
+        snap_b64 = await asyncio.to_thread(_encode_snapshot_base64, annotated_snap)
 
         payload = {
             "organizationId": organization_id,
@@ -1282,6 +1490,7 @@ class StreamMonitorWorker:
                 if raw_snap and annotated_snap
                 else {}
             ),
+            **({"snapshotBase64": snap_b64} if snap_b64 else {}),
         }
 
         await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
@@ -1304,6 +1513,7 @@ class StreamMonitorWorker:
         model_id: str,
         zones: list[dict],
         frame: np.ndarray,
+        live_boxes_sink: list[dict] | None = None,
     ) -> None:
         zone_alerts = self._zone_monitor.evaluate(camera_id, frame, zones)
         if not zone_alerts:
@@ -1325,8 +1535,9 @@ class StreamMonitorWorker:
                 }
             ]
 
-            # Green/yellow pass-through: live box only, zero snapshot & zero DB/siren spam
-            if not is_danger:
+            if live_boxes_sink is not None:
+                live_boxes_sink.extend(detections)
+            elif not is_danger:
                 await client.post(
                     f"{settings.api_base_url}/events/worker-live-boxes",
                     headers=headers,
@@ -1336,6 +1547,9 @@ class StreamMonitorWorker:
                         "detections": detections,
                     },
                 )
+
+            # Green/yellow pass-through: live box only, zero snapshot & zero DB/siren spam
+            if not is_danger:
                 continue
 
             key = (camera_id, f"zone:{alert['zoneId']}:danger")
@@ -1347,6 +1561,7 @@ class StreamMonitorWorker:
             raw_snap, annotated_snap = await asyncio.to_thread(
                 save_rgb_snapshot, frame, camera_id, detections
             )
+            snap_b64 = await asyncio.to_thread(_encode_snapshot_base64, annotated_snap)
             await asyncio.to_thread(_prune_old_snapshots)
             event_type = (
                 "zone_intrusion"
@@ -1376,6 +1591,7 @@ class StreamMonitorWorker:
                     if raw_snap and annotated_snap
                     else {}
                 ),
+                **({"snapshotBase64": snap_b64} if snap_b64 else {}),
             }
             await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
             logger.warning(
@@ -1397,17 +1613,28 @@ class StreamMonitorWorker:
         cfg: dict,
         class_ids: set[int],
         frame: np.ndarray,
+        precomputed_hits: list[dict] | None = None,
+        exclusion_zones: list[dict] | None = None,
+        live_boxes_sink: list[dict] | None = None,
     ) -> None:
         """Stream live Person/Vehicle bounding boxes over WebSocket without saving snapshots or DB rows."""
         model_slug = str(cfg.get("modelSlug", "person-detector-v1"))
         now = time.monotonic()
         ckey = (camera_id, model_slug)
-        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
+        if precomputed_hits is None and (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
             return
         self._last_coco_at[ckey] = now
 
-        threshold = float(cfg.get("confidenceThreshold", 0.45))
-        hits = await asyncio.to_thread(self._coco.detect_classes, frame, class_ids, threshold)
+        if precomputed_hits is not None:
+            hits = precomputed_hits
+        else:
+            threshold = float(cfg.get("confidenceThreshold", 0.45))
+            raw_hits = await asyncio.to_thread(self._coco.detect_classes, frame, class_ids, threshold)
+            hits = [
+                h
+                for h in raw_hits
+                if not (exclusion_zones and _box_in_exclusion(h["bbox"], exclusion_zones))
+            ]
 
         detections = [
             {
@@ -1419,6 +1646,10 @@ class StreamMonitorWorker:
             }
             for h in hits
         ]
+
+        if live_boxes_sink is not None:
+            live_boxes_sink.extend(detections)
+            return
 
         await client.post(
             f"{settings.api_base_url}/events/worker-live-boxes",
@@ -1439,6 +1670,7 @@ class StreamMonitorWorker:
         model_id: str,
         extinguishers: list[dict],
         frame: np.ndarray,
+        live_boxes_sink: list[dict] | None = None,
     ) -> None:
         ext_states = await asyncio.to_thread(
             self._extinguisher_monitor.evaluate, camera_id, frame, extinguishers
@@ -1474,18 +1706,21 @@ class StreamMonitorWorker:
                 }
             )
 
-        try:
-            await client.post(
-                f"{settings.api_base_url}/events/worker-live-boxes",
-                headers=headers,
-                json={
-                    "organizationId": organization_id,
-                    "cameraId": camera_id,
-                    "detections": live_boxes,
-                },
-            )
-        except Exception:
-            pass
+        if live_boxes_sink is not None:
+            live_boxes_sink.extend(live_boxes)
+        else:
+            try:
+                await client.post(
+                    f"{settings.api_base_url}/events/worker-live-boxes",
+                    headers=headers,
+                    json={
+                        "organizationId": organization_id,
+                        "cameraId": camera_id,
+                        "detections": live_boxes,
+                    },
+                )
+            except Exception:
+                pass
 
         now = time.monotonic()
         for st in ext_states:
@@ -1513,6 +1748,7 @@ class StreamMonitorWorker:
             raw_snap, annotated_snap = await asyncio.to_thread(
                 save_rgb_snapshot, frame, camera_id, detections
             )
+            snap_b64 = await asyncio.to_thread(_encode_snapshot_base64, annotated_snap)
             await asyncio.to_thread(_prune_old_snapshots)
             payload = {
                 "organizationId": organization_id,
@@ -1536,6 +1772,7 @@ class StreamMonitorWorker:
                     if raw_snap and annotated_snap
                     else {}
                 ),
+                **({"snapshotBase64": snap_b64} if snap_b64 else {}),
             }
             await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
             logger.warning(
@@ -1548,6 +1785,53 @@ class StreamMonitorWorker:
                 annotated_snap,
             )
 
+    def _detect_ppe_on_person_heads(
+        self,
+        frame: np.ndarray,
+        person_boxes: list[dict],
+        threshold: float,
+    ) -> list[dict]:
+        """Two-stage PPE: crop upper 40% head ROI of each verified person so gate lights/pillars never trigger."""
+        fh, fw = frame.shape[:2]
+        if fh == 0 or fw == 0 or not person_boxes:
+            return []
+        results: list[dict] = []
+        for p in person_boxes:
+            pb = p["bbox"]
+            pw = max(0.0, pb["x2"] - pb["x1"])
+            ph = max(0.0, pb["y2"] - pb["y1"])
+            if pw <= 0.0 or ph <= 0.0:
+                continue
+            hx1 = max(0, int((pb["x1"] - 0.04 * pw) * fw))
+            hx2 = min(fw, int((pb["x2"] + 0.04 * pw) * fw))
+            hy1 = max(0, int((pb["y1"] - 0.04 * ph) * fh))
+            hy2 = min(fh, int((pb["y1"] + 0.42 * ph) * fh))
+            if (hx2 - hx1) < 16 or (hy2 - hy1) < 16:
+                continue
+            head_crop = frame[hy1:hy2, hx1:hx2]
+            crop_hits = self._ppe.detect_classes(head_crop, {0, 1}, threshold, max_boxes=3)
+            if not crop_hits:
+                continue
+            best = max(crop_hits, key=lambda d: d["confidence"])
+            cb = best["bbox"]
+            cw = (hx2 - hx1) / fw
+            ch = (hy2 - hy1) / fh
+            ox = hx1 / fw
+            oy = hy1 / fh
+            results.append(
+                {
+                    "label": best["label"],
+                    "confidence": best["confidence"],
+                    "bbox": {
+                        "x1": round(max(0.0, min(1.0, ox + cb["x1"] * cw)), 4),
+                        "y1": round(max(0.0, min(1.0, oy + cb["y1"] * ch)), 4),
+                        "x2": round(max(0.0, min(1.0, ox + cb["x2"] * cw)), 4),
+                        "y2": round(max(0.0, min(1.0, oy + cb["y2"] * ch)), 4),
+                    },
+                }
+            )
+        return results
+
     async def _run_ppe_check(
         self,
         client: httpx.AsyncClient,
@@ -1556,16 +1840,30 @@ class StreamMonitorWorker:
         organization_id: str,
         cfg: dict,
         frame: np.ndarray,
+        person_boxes: list[dict] | None = None,
+        exclusion_zones: list[dict] | None = None,
+        live_boxes_sink: list[dict] | None = None,
     ) -> None:
-        """Runs YOLO26n Helmet/PPE detector: With Helmet=Green live box, Without Helmet=Red alert."""
+        """Runs Two-Stage Person-Gated Helmet/PPE detector: With Helmet=Green live box, Without Helmet=Red alert."""
         now = time.monotonic()
         ckey = (camera_id, "ppe-safety-v1")
-        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
+        if person_boxes is None and (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
             return
         self._last_coco_at[ckey] = now
 
         threshold = float(cfg.get("confidenceThreshold", 0.5))
-        hits = await asyncio.to_thread(self._ppe.detect_classes, frame, {0, 1}, threshold)
+        if person_boxes is not None:
+            hits = await asyncio.to_thread(
+                self._detect_ppe_on_person_heads, frame, person_boxes, threshold
+            )
+        else:
+            raw_hits = await asyncio.to_thread(self._ppe.detect_classes, frame, {0, 1}, threshold)
+            hits = [
+                h
+                for h in raw_hits
+                if not (exclusion_zones and _box_in_exclusion(h["bbox"], exclusion_zones))
+            ]
+
         detections = []
         violations = []
         for h in hits:
@@ -1582,15 +1880,18 @@ class StreamMonitorWorker:
             if is_violation:
                 violations.append(det)
 
-        await client.post(
-            f"{settings.api_base_url}/events/worker-live-boxes",
-            headers=headers,
-            json={
-                "organizationId": organization_id,
-                "cameraId": camera_id,
-                "detections": detections,
-            },
-        )
+        if live_boxes_sink is not None:
+            live_boxes_sink.extend(detections)
+        else:
+            await client.post(
+                f"{settings.api_base_url}/events/worker-live-boxes",
+                headers=headers,
+                json={
+                    "organizationId": organization_id,
+                    "cameraId": camera_id,
+                    "detections": detections,
+                },
+            )
 
         if not violations:
             self._consecutive_hits[ckey] = 0
@@ -1610,6 +1911,7 @@ class StreamMonitorWorker:
         raw_snap, annotated_snap = await asyncio.to_thread(
             save_rgb_snapshot, frame, camera_id, violations
         )
+        snap_b64 = await asyncio.to_thread(_encode_snapshot_base64, annotated_snap)
         await asyncio.to_thread(_prune_old_snapshots)
         payload = {
             "organizationId": organization_id,
@@ -1629,6 +1931,7 @@ class StreamMonitorWorker:
                 if raw_snap and annotated_snap
                 else {}
             ),
+            **({"snapshotBase64": snap_b64} if snap_b64 else {}),
         }
         await client.post(f"{settings.api_base_url}/events/worker-ingest", headers=headers, json=payload)
         logger.warning("PPE NO-HELMET ALERT on camera %s (snapshot=%s)", camera_id, annotated_snap)

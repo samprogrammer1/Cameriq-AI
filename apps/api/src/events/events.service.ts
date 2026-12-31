@@ -26,6 +26,10 @@ export class EventsService {
     if (!camera) throw new NotFoundException('Camera not found in organization');
 
     const incidentCode = `INC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const safeMetadata: Record<string, unknown> = { ...(dto.metadata ?? {}) };
+    if (dto.snapshotBase64 && dto.snapshotBase64.length <= 600_000) {
+      safeMetadata.snapshotBase64 = dto.snapshotBase64;
+    }
 
     const event = await this.prisma.detectionEvent.create({
       data: {
@@ -37,7 +41,7 @@ export class EventsService {
         eventType: dto.eventType,
         severity: dto.severity,
         confidence: dto.confidence,
-        metadata: (dto.metadata ?? {}) as Prisma.InputJsonValue,
+        metadata: safeMetadata as Prisma.InputJsonValue,
         occurredAt: dto.occurredAt ? new Date(dto.occurredAt) : new Date(),
         ...(dto.snapshotKeyRaw && dto.snapshotKeyAnnotated
           ? {
@@ -48,7 +52,16 @@ export class EventsService {
                 },
               },
             }
-          : {}),
+          : dto.snapshotBase64
+            ? {
+                snapshots: {
+                  create: {
+                    storageKeyRaw: `${incidentCode}_raw.jpg`,
+                    storageKeyAnnotated: `${incidentCode}_annotated.jpg`,
+                  },
+                },
+              }
+            : {}),
       },
       include: {
         camera: { select: { id: true, name: true } },
@@ -162,6 +175,34 @@ export class EventsService {
       if (fs.existsSync(fullPath)) {
         return fullPath;
       }
+    }
+
+    throw new NotFoundException('Snapshot file not found on storage');
+  }
+
+  async getEventSnapshotBuffer(organizationId: string, userId: string, eventId: string): Promise<Buffer> {
+    const event = await this.getEvent(organizationId, userId, eventId);
+    const snap = event.snapshots[0];
+    if (snap) {
+      const rawKey = snap.storageKeyAnnotated || snap.storageKeyRaw;
+      const filename = path.basename(rawKey);
+      const candidateDirs = [
+        path.resolve(process.cwd(), 'snapshots'),
+        path.resolve(process.cwd(), '../../snapshots'),
+        path.resolve(process.cwd(), '../../services/ai-engine/snapshots'),
+      ];
+      for (const dir of candidateDirs) {
+        const fullPath = path.join(dir, filename);
+        if (fs.existsSync(fullPath)) {
+          return fs.readFileSync(fullPath);
+        }
+      }
+    }
+
+    const meta = event.metadata as Record<string, unknown> | null;
+    const b64 = typeof meta?.snapshotBase64 === 'string' ? meta.snapshotBase64 : '';
+    if (b64) {
+      return Buffer.from(b64, 'base64');
     }
 
     throw new NotFoundException('Snapshot file not found on storage');

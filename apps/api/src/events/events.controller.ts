@@ -103,13 +103,12 @@ export class EventsController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Stream the captured JPEG snapshot image for a detection event' })
   async getSnapshot(@Req() req: { user: JwtUserPayload }, @Param('eventId') eventId: string) {
-    const filePath = await this.eventsService.getEventSnapshotPath(
+    const buffer = await this.eventsService.getEventSnapshotBuffer(
       req.user.organizationId,
       req.user.sub,
       eventId,
     );
-    const stream = fs.createReadStream(filePath);
-    return new StreamableFile(stream, {
+    return new StreamableFile(buffer, {
       type: 'image/jpeg',
       disposition: 'inline',
     });
