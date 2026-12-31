@@ -9,6 +9,8 @@ import {
   Bell,
   Building2,
   Camera,
+  Check,
+  Copy,
   Cpu,
   CreditCard,
   ExternalLink,
@@ -26,6 +28,7 @@ import {
   Shield,
   SlidersHorizontal,
   Sun,
+  Terminal,
   Ticket,
   TrendingUp,
   Users,
@@ -234,6 +237,13 @@ export default function SuperAdminPage() {
   const [editModels, setEditModels] = useState<string[]>([]);
   const [editActions, setEditActions] = useState<string[]>([]);
   const [editPages, setEditPages] = useState<string[]>([]);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const copyText = (key: string, value: string) => {
+    navigator.clipboard?.writeText(value);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+  };
 
   // Create / Edit Package Modal State
   const [planModalOpen, setPlanModalOpen] = useState(false);
@@ -1020,11 +1030,36 @@ export default function SuperAdminPage() {
                       {orgs.map((o) => {
                         const sub = o.subscriptions[0];
                         const activeModels = o.modelEntitlements?.filter((m) => m.enabled) ?? [];
+                        const edgeCmd = [
+                          `$env:API_BASE_URL="${API_BASE}"`,
+                          `$env:SUPER_ADMIN_SECRET="cameriq_super_admin_dev_key"`,
+                          `$env:ORGANIZATION_ID="${o.id}"`,
+                          `services\\ai-engine\\.venv\\Scripts\\uvicorn.exe app.main:app --app-dir services\\ai-engine --host 0.0.0.0 --port 8000`,
+                        ].join('\n');
+                        const curlCmd = `curl.exe -H "x-super-admin-key: cameriq_super_admin_dev_key" "${API_BASE}/ai-models/active-streams?organizationId=${o.id}"`;
                         return (
                           <tr key={o.id} className="hover:bg-[var(--bg)]/40">
                             <td className="px-5 py-3.5">
                               <p className="font-semibold">{o.name}</p>
                               <p className="text-xs capitalize text-[var(--muted)]">{o.industryType}</p>
+                              <div className="mt-1 flex items-center gap-1.5">
+                                <code className="rounded bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                                  {o.id}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(`id-${o.id}`, o.id)}
+                                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--border)]/40"
+                                  title="Copy Organization ID"
+                                >
+                                  {copiedKey === `id-${o.id}` ? (
+                                    <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-2.5 w-2.5" />
+                                  )}
+                                  {copiedKey === `id-${o.id}` ? 'Copied' : 'ID'}
+                                </button>
+                              </div>
                             </td>
                             <td className="px-5 py-3.5">
                               <span className="rounded-lg bg-[var(--accent)]/15 px-2.5 py-1 text-xs font-semibold uppercase text-[var(--accent)]">
@@ -1057,14 +1092,42 @@ export default function SuperAdminPage() {
                               </div>
                             </td>
                             <td className="px-5 py-3.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => openEditOrgDrawer(o)}
-                                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
-                              >
-                                <SlidersHorizontal className="h-3.5 w-3.5" />
-                                Manage Access
-                              </button>
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(`cmd-${o.id}`, edgeCmd)}
+                                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
+                                  title="Copy Factory PC PowerShell Start Command"
+                                >
+                                  {copiedKey === `cmd-${o.id}` ? (
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Terminal className="h-3.5 w-3.5" />
+                                  )}
+                                  {copiedKey === `cmd-${o.id}` ? 'Copied CMD' : 'Copy CMD'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(`curl-${o.id}`, curlCmd)}
+                                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--border)] px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
+                                  title="Copy Active Streams Curl Command"
+                                >
+                                  {copiedKey === `curl-${o.id}` ? (
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-3.5 w-3.5" />
+                                  )}
+                                  {copiedKey === `curl-${o.id}` ? 'Copied Curl' : 'Curl'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditOrgDrawer(o)}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--border)]/40"
+                                >
+                                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                                  Manage Access
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
