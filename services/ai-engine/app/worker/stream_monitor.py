@@ -386,12 +386,14 @@ def has_luminous_fire_core(
     core_pixels = int(np.count_nonzero(core_mask))
     halo_pixels = int(np.count_nonzero(halo_mask))
     green_pixels = int(np.count_nonzero(green_mask))
+    glare_pixels = int(np.count_nonzero((b > 175) & ((r - b) < 35)))
     roi_area = float(max(1, roi.shape[0] * roi.shape[1]))
     core_ratio = float(core_pixels) / roi_area
     halo_ratio = float(halo_pixels) / roi_area
     green_ratio = float(green_pixels) / roi_area
+    glare_ratio = float(glare_pixels) / roi_area
 
-    if green_ratio > 0.35:
+    if green_ratio > 0.35 or glare_ratio > 0.25:
         return False
 
     if float(np.percentile(r, 98)) < 245.0:
@@ -1286,11 +1288,17 @@ class StreamMonitorWorker:
             self._consecutive_hits[key] = 0
             return False, 0.0, None
 
+        # Small night-time glare / streetlamps / vehicle lights (<3% frame) must exceed 0.72 confidence
+        area_ratio = max(0.0, (bbox["x2"] - bbox["x1"]) * (bbox["y2"] - bbox["y1"]))
+        if used_yolo and label == "fire" and area_ratio < 0.03 and float(frame.mean()) < 90.0 and confidence < 0.72:
+            self._consecutive_hits[key] = 0
+            return False, confidence, None
+
         # Require temporal flicker for fire unless YOLO confidence >= 0.90; smoke drifts smoothly at >= 0.55
         flicker_ok = (
             (used_yolo and label == "smoke" and confidence >= 0.55)
             or (used_yolo and confidence >= 0.90)
-            or is_flickering_flame(prev, frame, bbox)
+            or is_flickering_flame(prev, frame, bbox, min_flicker_diff=3.5)
         )
         if not flicker_ok:
             # Static light source / red jacket / wooden wall / skin -> reset hits
@@ -1438,17 +1446,40 @@ class StreamMonitorWorker:
 
         live_boxes: list[dict] = []
         verified_persons: list[dict] | None = None
-        if (person_cfg or ppe_cfg or extinguishers or all_zones or fire_cfg) and self._coco.available:
+        vehicle_boxes: list[dict] | None = None
+        need_person = bool(person_cfg or ppe_cfg or extinguishers or all_zones or fire_cfg)
+        need_vehicle = bool(vehicle_cfg or fire_cfg)
+        if (need_person or need_vehicle) and self._coco.available:
+            query_classes: set[int] = set()
+            if need_person:
+                query_classes.add(0)
+            if need_vehicle:
+                query_classes.update({2, 3, 5, 7})
             p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
-            raw_persons = await asyncio.to_thread(self._coco.detect_classes, frame, {0}, p_thresh)
-            filtered_persons = [
-                h
-                for h in raw_persons
-                if _is_valid_person_box(h["bbox"], h["confidence"])
-                and not _is_foliage_box(frame, h["bbox"], h["confidence"])
-                and not _box_in_exclusion(h["bbox"], exclusion_zones)
-            ]
-            verified_persons = self._person_tracker.update(camera_id, filtered_persons)
+            v_thresh = float((vehicle_cfg or {}).get("confidenceThreshold", 0.40))
+            coco_thresh = min(p_thresh if need_person else 1.0, v_thresh if need_vehicle else 1.0)
+            raw_coco = await asyncio.to_thread(self._coco.detect_classes, frame, query_classes, coco_thresh)
+
+            if need_person:
+                filtered_persons = [
+                    h
+                    for h in raw_coco
+                    if h.get("label") == "person"
+                    and h.get("confidence", 0.0) >= p_thresh
+                    and _is_valid_person_box(h["bbox"], h["confidence"])
+                    and not _is_foliage_box(frame, h["bbox"], h["confidence"])
+                    and not _box_in_exclusion(h["bbox"], exclusion_zones)
+                ]
+                verified_persons = self._person_tracker.update(camera_id, filtered_persons)
+
+            if need_vehicle:
+                vehicle_boxes = [
+                    h
+                    for h in raw_coco
+                    if h.get("label") in ("car", "motorcycle", "bus", "truck")
+                    and h.get("confidence", 0.0) >= v_thresh
+                    and not _box_in_exclusion(h["bbox"], exclusion_zones)
+                ]
 
         tasks = []
         if fire_cfg or smoke_cfg:
@@ -1465,6 +1496,7 @@ class StreamMonitorWorker:
                     allow_smoke=bool(smoke_cfg),
                     allow_fire=bool(fire_cfg),
                     person_boxes=verified_persons,
+                    vehicle_boxes=vehicle_boxes,
                     exclusion_zones=exclusion_zones,
                     live_boxes_sink=live_boxes,
                 )
@@ -1528,6 +1560,7 @@ class StreamMonitorWorker:
                     vehicle_cfg,
                     {2, 3, 5, 7},
                     frame,
+                    precomputed_hits=vehicle_boxes,
                     exclusion_zones=exclusion_zones,
                     live_boxes_sink=live_boxes,
                 )
@@ -1585,6 +1618,7 @@ class StreamMonitorWorker:
         allow_smoke: bool = False,
         allow_fire: bool = True,
         person_boxes: list[dict] | None = None,
+        vehicle_boxes: list[dict] | None = None,
         exclusion_zones: list[dict] | None = None,
         live_boxes_sink: list[dict] | None = None,
     ) -> None:
@@ -1597,10 +1631,23 @@ class StreamMonitorWorker:
         )
         if not confirmed:
             return
-        if bbox and exclusion_zones and _box_in_exclusion(bbox, exclusion_zones):
-            return
 
         label = self._last_label.get(camera_id, "fire")
+        fire_min_conf = max(0.75, float(fire_cfg.get("confidenceThreshold", 0.75)))
+        if label == "fire" and confidence < fire_min_conf:
+            self._consecutive_hits[(camera_id, "fire-detector-v1")] = 0
+            logger.info(
+                "[FIRE SUPPRESSED] camera=%s conf=%.2f min_conf=%.2f reason=below_75_floor",
+                camera_id,
+                confidence,
+                fire_min_conf,
+            )
+            return
+
+        if bbox and exclusion_zones and _box_in_exclusion(bbox, exclusion_zones):
+            logger.info("[FIRE SUPPRESSED] camera=%s conf=%.2f reason=exclusion_zone", camera_id, confidence)
+            return
+
         if (
             label == "fire"
             and bbox
@@ -1609,6 +1656,21 @@ class StreamMonitorWorker:
             and any(_box_overlap_ratio(bbox, p["bbox"]) >= 0.40 for p in person_boxes)
         ):
             self._consecutive_hits[(camera_id, "fire-detector-v1")] = 0
+            logger.info("[FIRE SUPPRESSED] camera=%s conf=%.2f reason=person_clothing_overlap", camera_id, confidence)
+            return
+
+        if (
+            label == "fire"
+            and bbox
+            and vehicle_boxes
+            and confidence < 0.90
+            and any(
+                _box_overlap_ratio(bbox, v["bbox"]) >= 0.30 or _bbox_iou(bbox, v["bbox"]) >= 0.15
+                for v in vehicle_boxes
+            )
+        ):
+            self._consecutive_hits[(camera_id, "fire-detector-v1")] = 0
+            logger.info("[FIRE SUPPRESSED] camera=%s conf=%.2f reason=vehicle_light_overlap", camera_id, confidence)
             return
 
         area_ratio = (
@@ -1621,7 +1683,6 @@ class StreamMonitorWorker:
             return
 
         now = time.monotonic()
-        label = self._last_label.get(camera_id, "fire")
         risk_level = "LOW_FLAME" if severity in ("LOW", "MEDIUM") else "DANGER"
         detections = (
             [
@@ -1638,7 +1699,8 @@ class StreamMonitorWorker:
             else []
         )
 
-        if detections and (confidence >= 0.65 or severity in ("HIGH", "CRITICAL")):
+        show_live_box = (label == "smoke" and confidence >= 0.55) or (confidence >= 0.75)
+        if detections and show_live_box:
             if live_boxes_sink is not None:
                 live_boxes_sink.extend(detections)
             else:
