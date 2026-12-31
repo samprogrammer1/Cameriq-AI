@@ -309,6 +309,45 @@ class YoloOnnxCocoDetector:
                             }
                         )
 
+        # Suppress false person boxes (e.g. dogs, scooty backrests) that overlap competing COCO classes
+        if self.close_up_person_boost and 0 in target_class_ids and any(r["label"] == "person" for r in results):
+            competing_ids = {1, 2, 3, 5, 7, 15, 16, 17, 18, 19, 56, 57}
+            comp_mask = np.isin(best_classes, list(competing_ids)) & (best_scores >= 0.35)
+            comp_indices = np.where(comp_mask)[0]
+            if len(comp_indices) > 0:
+                comp_boxes: list[tuple[int, float, dict[str, float]]] = []
+                for cidx in comp_indices[:80]:
+                    ccx, ccy, cbw, cbh = boxes_xywh[cidx]
+                    cx1 = max(0.0, min(1.0, float(((ccx - cbw / 2.0) - pad_x) / nw)))
+                    cy1 = max(0.0, min(1.0, float(((ccy - cbh / 2.0) - pad_y) / nh)))
+                    cx2 = max(0.0, min(1.0, float(((ccx + cbw / 2.0) - pad_x) / nw)))
+                    cy2 = max(0.0, min(1.0, float(((ccy + cbh / 2.0) - pad_y) / nh)))
+                    if cx2 > cx1 and cy2 > cy1:
+                        comp_boxes.append((
+                            int(best_classes[cidx]),
+                            float(best_scores[cidx]),
+                            {"x1": cx1, "y1": cy1, "x2": cx2, "y2": cy2},
+                        ))
+
+                filtered_results: list[dict] = []
+                for r in results:
+                    if r["label"] != "person":
+                        filtered_results.append(r)
+                        continue
+                    pb = r["bbox"]
+                    pconf = float(r["confidence"])
+                    is_competing_fp = any(
+                        (
+                            _bbox_iou(pb, cb) >= 0.35
+                            or _box_overlap_ratio(pb, cb) >= 0.50
+                        )
+                        and (cconf >= pconf * 0.75 or (ccls in (1, 3, 15, 16) and pconf < 0.82))
+                        for ccls, cconf, cb in comp_boxes
+                    )
+                    if not is_competing_fp:
+                        filtered_results.append(r)
+                results = filtered_results
+
         return results
 
 
@@ -1216,6 +1255,7 @@ class StreamMonitorWorker:
         self._pending_heartbeats: dict[str, bool] = {}
         self._heartbeat_state_changed: bool = False
         self._person_tracker = _TemporalBoxTracker()
+        self._prev_fire_bbox: dict[str, dict[str, float]] = {}
 
     def _record_camera_heartbeat(self, camera_id: str, online: bool) -> None:
         prev = self._camera_online_state.get(camera_id)
@@ -1304,6 +1344,16 @@ class StreamMonitorWorker:
             # Static light source / red jacket / wooden wall / skin -> reset hits
             self._consecutive_hits[key] = 0
             return False, confidence, None
+
+        # Static parked headlight/ground-glow at night has near-zero box jitter (<3.5% area change)
+        prev_fb = self._prev_fire_bbox.get(camera_id)
+        self._prev_fire_bbox[camera_id] = bbox
+        if used_yolo and label == "fire" and confidence < 0.95 and float(frame.mean()) < 90.0 and prev_fb is not None:
+            prev_area = max(1e-6, (prev_fb["x2"] - prev_fb["x1"]) * (prev_fb["y2"] - prev_fb["y1"]))
+            area_jitter = abs(area_ratio - prev_area) / prev_area
+            if _bbox_iou(bbox, prev_fb) >= 0.92 and area_jitter < 0.035:
+                self._consecutive_hits[key] = 0
+                return False, confidence, None
 
         hits = self._consecutive_hits.get(key, 0) + 1
         self._consecutive_hits[key] = hits
@@ -1663,9 +1713,11 @@ class StreamMonitorWorker:
             label == "fire"
             and bbox
             and vehicle_boxes
-            and confidence < 0.90
+            and confidence < 0.92
             and any(
-                _box_overlap_ratio(bbox, v["bbox"]) >= 0.30 or _bbox_iou(bbox, v["bbox"]) >= 0.15
+                _box_overlap_ratio(bbox, v["bbox"]) >= 0.30
+                or _box_overlap_ratio(v["bbox"], bbox) >= 0.35
+                or _bbox_iou(bbox, v["bbox"]) >= 0.15
                 for v in vehicle_boxes
             )
         ):
