@@ -13,10 +13,14 @@ class Settings(BaseSettings):
         default="http://localhost:4000/api/v1",
         validation_alias=AliasChoices("AI_API_BASE_URL", "API_BASE_URL"),
     )
+    organization_id: str = Field(
+        default="",
+        validation_alias=AliasChoices("AI_ORGANIZATION_ID", "ORGANIZATION_ID"),
+    )
     fire_onnx_path: str = str(Path(__file__).resolve().parents[1] / "weights" / "fire_smoke_yolov8n.onnx")
     yolo_coco_path: str = str(Path(__file__).resolve().parents[1] / "weights" / "yolov8n.onnx")
     ppe_onnx_path: str = str(Path(__file__).resolve().parents[1] / "weights" / "ppe_helmet.onnx")
-    alert_interval_sec: float = 60.0
+    alert_interval_sec: float = 15.0
 
     model_config = {
         "env_prefix": "AI_",

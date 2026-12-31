@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import numpy as np
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from app.camera_doctor.analyzer import CameraDoctorAnalyzer, CameraHealthReport
 from app.config import settings
@@ -13,7 +13,30 @@ from app.models.base import ModelManifest
 from app.models.registry import ModelRegistry
 from app.worker.stream_monitor import StreamMonitorWorker
 
-stream_monitor = StreamMonitorWorker(alert_interval_sec=settings.alert_interval_sec, required_hits=3)
+_box_ws_clients: dict[str, set[WebSocket]] = {}
+
+
+async def _broadcast_live_boxes(camera_id: str, detections: list[dict]) -> None:
+    targets = list(_box_ws_clients.get(camera_id, ())) + list(_box_ws_clients.get("all", ()))
+    if not targets:
+        return
+    payload = {"cameraId": camera_id, "detections": detections}
+    dead: list[WebSocket] = []
+    for ws in targets:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        for bucket in _box_ws_clients.values():
+            bucket.discard(ws)
+
+
+stream_monitor = StreamMonitorWorker(
+    alert_interval_sec=settings.alert_interval_sec,
+    required_hits=2,
+    on_live_boxes=_broadcast_live_boxes,
+)
 
 
 @asynccontextmanager
@@ -32,6 +55,18 @@ app = FastAPI(
     description="Decoupled Computer Vision and LangGraph Compute Plane",
     lifespan=lifespan,
 )
+
+
+@app.websocket("/ws/boxes/{camera_id}")
+async def live_boxes_ws(websocket: WebSocket, camera_id: str):
+    await websocket.accept()
+    _box_ws_clients.setdefault(camera_id, set()).add(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except (WebSocketDisconnect, Exception):
+        for bucket in _box_ws_clients.values():
+            bucket.discard(websocket)
 
 registry = ModelRegistry()
 pipeline = InferencePipeline(registry)

@@ -264,11 +264,11 @@ class YoloOnnxCocoDetector:
         best_classes = class_scores.argmax(axis=1)
         best_scores = class_scores.max(axis=1)
 
-        # Outdoor/CCTV persons typically score 0.42-0.92 with letterbox; <0.40 is mostly foliage/noise
+        # Detect full and half-visible/edge persons (>=0.36); tracker filters single-frame foliage <0.45
         thresh = (
-            max(0.42, min(confidence_threshold, 0.50))
+            0.36
             if (self.close_up_person_boost and 0 in target_class_ids)
-            else max(0.42, confidence_threshold)
+            else max(0.40, confidence_threshold)
         )
         cls_mask = np.isin(best_classes, list(target_class_ids)) & (best_scores >= thresh)
         indices = np.where(cls_mask)[0]
@@ -376,17 +376,25 @@ def has_luminous_fire_core(
     g = roi[:, :, 1].astype(np.int16)
     b = roi[:, :, 2].astype(np.int16)
 
+    # White-hot flame cores still carry warm R-B bias; pure sunlit concrete/sky (b > 215, r-b < 30) is excluded
     core_mask = ((r > 240) & (g > 160) & (b < 110) & (r > g + 15) & (r - b > 100)) | (
-        (r > 250) & (g > 225) & (b > 155)
+        (r > 248) & (g > 215) & (b > 140) & (b <= 215) & (r - b >= 30)
     )
     halo_mask = (r > 195) & (g >= 45) & (g <= 160) & (b < 85) & (r > g + 40)
+    green_mask = (g > r + 8) & (g > b + 8)
 
     core_pixels = int(np.count_nonzero(core_mask))
     halo_pixels = int(np.count_nonzero(halo_mask))
+    green_pixels = int(np.count_nonzero(green_mask))
     roi_area = float(max(1, roi.shape[0] * roi.shape[1]))
     core_ratio = float(core_pixels) / roi_area
+    halo_ratio = float(halo_pixels) / roi_area
+    green_ratio = float(green_pixels) / roi_area
 
-    return core_pixels >= 10 and halo_pixels >= 8 and core_ratio >= 0.015
+    if green_ratio > 0.35:
+        return False
+
+    return core_pixels >= 10 and halo_pixels >= 8 and core_ratio >= 0.015 and halo_ratio >= 0.012
 
 
 def is_flickering_flame(
@@ -680,10 +688,10 @@ def _is_valid_person_box(bbox: dict[str, float]) -> bool:
     bw = max(0.0, bbox["x2"] - bbox["x1"])
     bh = max(0.0, bbox["y2"] - bbox["y1"])
     area = bw * bh
-    if area < 0.0020 or area > 0.88:
+    if area < 0.0015 or area > 0.90:
         return False
     aspect = bw / max(1e-5, bh)
-    return 0.14 <= aspect <= 1.35
+    return 0.12 <= aspect <= 1.65
 
 
 def _bbox_iou(a: dict[str, float], b: dict[str, float]) -> float:
@@ -700,17 +708,17 @@ def _bbox_iou(a: dict[str, float], b: dict[str, float]) -> float:
 
 
 class _TemporalBoxTracker:
-    """IoU temporal confirmation + EMA smoothing to suppress flickering foliage and jitter."""
+    """IoU + velocity-predicted smoothing so boxes stay locked on forward/backward moving persons."""
 
-    def __init__(self, iou_thresh: float = 0.25, alpha: float = 0.65) -> None:
+    def __init__(self, iou_thresh: float = 0.08, alpha: float = 0.86) -> None:
         self._iou_thresh = iou_thresh
         self._alpha = alpha
         self._tracks: dict[str, list[dict]] = {}
 
-    def update(self, camera_id: str, detections: list[dict], high_conf_pass: float = 0.58) -> list[dict]:
+    def update(self, camera_id: str, detections: list[dict], high_conf_pass: float = 0.44) -> list[dict]:
         prev = self._tracks.get(camera_id, [])
         now = time.monotonic()
-        prev = [t for t in prev if (now - t["ts"]) < 2.5]
+        prev = [t for t in prev if (now - t["ts"]) < 2.0]
         used: set[int] = set()
         next_tracks: list[dict] = []
         confirmed: list[dict] = []
@@ -727,23 +735,37 @@ class _TemporalBoxTracker:
                     best_iou = iou
                     best_idx = idx
 
+            cx = (box["x1"] + box["x2"]) * 0.5
+            cy = (box["y1"] + box["y2"]) * 0.5
+            bw = box["x2"] - box["x1"]
+            bh = box["y2"] - box["y1"]
+
             if best_idx >= 0:
                 used.add(best_idx)
                 tr = prev[best_idx]
+                dt = max(0.05, now - tr["ts"])
+                pcx = (tr["raw"]["x1"] + tr["raw"]["x2"]) * 0.5
+                pcy = (tr["raw"]["y1"] + tr["raw"]["y2"]) * 0.5
+                vx = max(-0.5, min(0.5, (cx - pcx) / dt))
+                vy = max(-0.5, min(0.5, (cy - pcy) / dt))
+                # Slight 0.08s forward velocity lead compensates for RTSP/render latency
+                lead = 0.08
+                pred_cx = max(bw * 0.5, min(1.0 - bw * 0.5, cx + vx * lead))
+                pred_cy = max(bh * 0.5, min(1.0 - bh * 0.5, cy + vy * lead))
                 a = self._alpha
                 pb = tr["bbox"]
                 smooth = {
-                    "x1": round(a * box["x1"] + (1.0 - a) * pb["x1"], 4),
-                    "y1": round(a * box["y1"] + (1.0 - a) * pb["y1"], 4),
-                    "x2": round(a * box["x2"] + (1.0 - a) * pb["x2"], 4),
-                    "y2": round(a * box["y2"] + (1.0 - a) * pb["y2"], 4),
+                    "x1": round(max(0.0, min(1.0, a * (pred_cx - bw * 0.5) + (1.0 - a) * pb["x1"])), 4),
+                    "y1": round(max(0.0, min(1.0, a * (pred_cy - bh * 0.5) + (1.0 - a) * pb["y1"])), 4),
+                    "x2": round(max(0.0, min(1.0, a * (pred_cx + bw * 0.5) + (1.0 - a) * pb["x2"])), 4),
+                    "y2": round(max(0.0, min(1.0, a * (pred_cy + bh * 0.5) + (1.0 - a) * pb["y2"])), 4),
                 }
                 hits = tr["hits"] + 1
             else:
                 smooth = box
                 hits = 1
 
-            next_tracks.append({"bbox": smooth, "hits": hits, "ts": now})
+            next_tracks.append({"bbox": smooth, "raw": box, "hits": hits, "ts": now})
             if hits >= 2 or det["confidence"] >= high_conf_pass:
                 confirmed.append({**det, "bbox": smooth})
 
@@ -955,11 +977,22 @@ class _ExtinguisherMonitor:
         cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
         return gray, hist
 
+    @staticmethod
+    def _edge_similarity(curr_gray: np.ndarray, ref_gray: np.ndarray) -> float:
+        gx1 = cv2.Sobel(curr_gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy1 = cv2.Sobel(curr_gray, cv2.CV_32F, 0, 1, ksize=3)
+        gx2 = cv2.Sobel(ref_gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy2 = cv2.Sobel(ref_gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag1 = cv2.magnitude(gx1, gy1)
+        mag2 = cv2.magnitude(gx2, gy2)
+        return max(0.0, float(cv2.matchTemplate(mag1, mag2, cv2.TM_CCOEFF_NORMED)[0][0]))
+
     def evaluate(
         self,
         camera_id: str,
         frame_rgb: np.ndarray,
         extinguishers: list[dict],
+        person_boxes: list[dict] | None = None,
     ) -> list[dict]:
         if not extinguishers or frame_rgb.size == 0:
             return []
@@ -1010,12 +1043,23 @@ class _ExtinguisherMonitor:
             ref_hist = self._ref_hist[ekey]
             ncc = float(cv2.matchTemplate(curr_gray, ref_gray, cv2.TM_CCOEFF_NORMED)[0][0])
             hist_sim = float(cv2.compareHist(curr_hist, ref_hist, cv2.HISTCMP_CORREL))
-            vis_score = max(0.0, min(1.0, 0.65 * max(0.0, ncc) + 0.35 * max(0.0, hist_sim)))
+            edge_sim = self._edge_similarity(curr_gray, ref_gray)
+            vis_score = max(
+                0.0,
+                min(1.0, 0.45 * max(0.0, ncc) + 0.30 * max(0.0, hist_sim) + 0.25 * edge_sim),
+            )
 
-            if vis_score < 0.48:
+            roi_box = {"x1": bx1, "y1": by1, "x2": bx2, "y2": by2}
+            person_occluding = bool(
+                person_boxes and any(_bbox_iou(roi_box, p["bbox"]) > 0.05 for p in person_boxes)
+            )
+            # If no person is blocking the ROI and structural/edge similarity dropped clearly, confirm removal in <=1s
+            effective_thresh = min(thresh_sec, 1.0) if (person_boxes is not None and not person_occluding) else thresh_sec
+
+            if vis_score < 0.50:
                 since = self._missing_since.setdefault(ekey, now)
                 elapsed = now - since
-                is_lost = elapsed >= thresh_sec
+                is_lost = elapsed >= effective_thresh
                 if is_lost:
                     self._lost_notified[ekey] = True
                 results.append(
@@ -1025,7 +1069,7 @@ class _ExtinguisherMonitor:
                         "state": "VISIBILITY_LOST" if is_lost else "SUSPECTED_LOST",
                         "visibilityScore": round(vis_score, 3),
                         "elapsedSec": round(elapsed, 1),
-                        "bbox": {"x1": bx1, "y1": by1, "x2": bx2, "y2": by2},
+                        "bbox": roi_box,
                     }
                 )
             else:
@@ -1052,9 +1096,15 @@ class StreamMonitorWorker:
     plus live polygon zone intrusion, ExtinguisherGuard, and Person/Vehicle tracking.
     """
 
-    def __init__(self, alert_interval_sec: float = 60.0, required_hits: int = 3) -> None:
+    def __init__(
+        self,
+        alert_interval_sec: float = 60.0,
+        required_hits: int = 3,
+        on_live_boxes=None,
+    ) -> None:
         self.alert_interval_sec = alert_interval_sec
         self.required_hits = required_hits
+        self._on_live_boxes = on_live_boxes
         self._last_alert_at: dict[tuple[str, str], float] = {}
         self._last_coco_at: dict[tuple[str, str], float] = {}
         self._consecutive_hits: dict[tuple[str, str], int] = {}
@@ -1178,9 +1228,20 @@ class StreamMonitorWorker:
                 try:
                     now = time.monotonic()
                     if not cached_streams or (now - last_streams_fetch) >= 15.0:
-                        resp = await client.get(f"{settings.api_base_url}/ai-models/active-streams", headers=headers)
+                        org_filter = settings.organization_id.strip()
+                        streams_url = (
+                            f"{settings.api_base_url}/ai-models/active-streams?organizationId={org_filter}"
+                            if org_filter
+                            else f"{settings.api_base_url}/ai-models/active-streams"
+                        )
+                        resp = await client.get(streams_url, headers=headers)
                         if resp.status_code == 200:
-                            cached_streams = resp.json()
+                            fetched = resp.json()
+                            cached_streams = (
+                                [c for c in fetched if c.get("organizationId") == org_filter]
+                                if org_filter
+                                else fetched
+                            )
                             last_streams_fetch = now
                         elif resp.status_code in (401, 403):
                             logger.warning("AI Worker auth rejected (%s) — check SUPER_ADMIN_SECRET", resp.status_code)
@@ -1194,7 +1255,7 @@ class StreamMonitorWorker:
                     logger.debug("Stream monitor poll error: %s", exc)
 
                 any_candidate = any(v > 0 for v in self._consecutive_hits.values())
-                await asyncio.sleep(0.20 if any_candidate else 0.35)
+                await asyncio.sleep(0.06 if any_candidate else 0.14)
 
     def stop(self) -> None:
         self._running = False
@@ -1268,7 +1329,7 @@ class StreamMonitorWorker:
 
         live_boxes: list[dict] = []
         verified_persons: list[dict] | None = None
-        if (person_cfg or ppe_cfg) and self._coco.available:
+        if (person_cfg or ppe_cfg or extinguishers) and self._coco.available:
             p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
             raw_persons = await asyncio.to_thread(self._coco.detect_classes, frame, {0}, p_thresh)
             filtered_persons = [
@@ -1323,6 +1384,7 @@ class StreamMonitorWorker:
                     effective_ext_cfg["modelId"],
                     extinguishers,
                     frame,
+                    person_boxes=verified_persons,
                     live_boxes_sink=live_boxes,
                 )
             )
@@ -1377,18 +1439,27 @@ class StreamMonitorWorker:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         if person_cfg or vehicle_cfg or ppe_cfg or fire_cfg or smoke_cfg or extinguishers or all_zones:
-            try:
-                await client.post(
-                    f"{settings.api_base_url}/events/worker-live-boxes",
-                    headers=headers,
-                    json={
-                        "organizationId": organization_id,
-                        "cameraId": camera_id,
-                        "detections": live_boxes,
-                    },
-                )
-            except Exception:
-                pass
+            if self._on_live_boxes is not None:
+                try:
+                    await self._on_live_boxes(camera_id, live_boxes)
+                except Exception:
+                    pass
+
+            async def _send_live_boxes() -> None:
+                try:
+                    await client.post(
+                        f"{settings.api_base_url}/events/worker-live-boxes",
+                        headers=headers,
+                        json={
+                            "organizationId": organization_id,
+                            "cameraId": camera_id,
+                            "detections": live_boxes,
+                        },
+                    )
+                except Exception:
+                    pass
+
+            asyncio.create_task(_send_live_boxes())
 
     async def _run_fire_check(
         self,
@@ -1670,10 +1741,11 @@ class StreamMonitorWorker:
         model_id: str,
         extinguishers: list[dict],
         frame: np.ndarray,
+        person_boxes: list[dict] | None = None,
         live_boxes_sink: list[dict] | None = None,
     ) -> None:
         ext_states = await asyncio.to_thread(
-            self._extinguisher_monitor.evaluate, camera_id, frame, extinguishers
+            self._extinguisher_monitor.evaluate, camera_id, frame, extinguishers, person_boxes
         )
         if not ext_states:
             return

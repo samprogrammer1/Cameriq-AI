@@ -196,9 +196,13 @@ export class AiModelsService {
     return config;
   }
 
-  async getActiveStreamsForWorker() {
+  async getActiveStreamsForWorker(organizationId?: string) {
     const cameras = await this.prisma.camera.findMany({
-      where: { deletedAt: null, aiStatus: AiProcessingStatus.ACTIVE },
+      where: {
+        deletedAt: null,
+        aiStatus: AiProcessingStatus.ACTIVE,
+        ...(organizationId ? { organizationId } : {}),
+      },
       include: {
         credentials: true,
         aiConfigs: {

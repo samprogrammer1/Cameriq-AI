@@ -70,32 +70,61 @@ export function CameraLivePreview({
     const socket = io(`${WS_BASE}/events`, { auth: { token: accessToken } });
 
     const boxesBySlug = new Map<string, { boxes: DetectionOverlayBox[]; ts: number }>();
+    let lastLocalAt = 0;
+
+    const applyDetections = (incoming: DetectionOverlayBox[], isLocal: boolean) => {
+      const now = Date.now();
+      if (!isLocal && now - lastLocalAt < 2000) return;
+      if (isLocal) {
+        lastLocalAt = now;
+        setLiveBoxes(incoming);
+        return;
+      }
+      const grouped = new Map<string, DetectionOverlayBox[]>();
+      for (const d of incoming) {
+        const slug = d.modelSlug || 'default';
+        const list = grouped.get(slug) ?? [];
+        list.push(d);
+        grouped.set(slug, list);
+      }
+      for (const [slug, list] of grouped.entries()) {
+        boxesBySlug.set(slug, { boxes: list, ts: now });
+      }
+      for (const [slug, entry] of boxesBySlug.entries()) {
+        if (now - entry.ts > 1200) boxesBySlug.delete(slug);
+      }
+      setLiveBoxes(Array.from(boxesBySlug.values()).flatMap((e) => e.boxes));
+    };
 
     socket.on(
       'live.detections',
       (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
         if (evt.cameraId !== activeCamId) return;
-        const now = Date.now();
-        const incoming = evt.detections ?? [];
-        const grouped = new Map<string, DetectionOverlayBox[]>();
-        for (const d of incoming) {
-          const slug = d.modelSlug || 'default';
-          const list = grouped.get(slug) ?? [];
-          list.push(d);
-          grouped.set(slug, list);
-        }
-        for (const [slug, list] of grouped.entries()) {
-          boxesBySlug.set(slug, { boxes: list, ts: now });
-        }
-        for (const [slug, entry] of boxesBySlug.entries()) {
-          if (now - entry.ts > 1200) boxesBySlug.delete(slug);
-        }
-        setLiveBoxes(Array.from(boxesBySlug.values()).flatMap((e) => e.boxes));
+        applyDetections(evt.detections ?? [], false);
       },
     );
 
+    let localWs: WebSocket | null = null;
+    try {
+      const aiWsBase = (process.env.NEXT_PUBLIC_AI_ENGINE_WS_URL ?? 'ws://127.0.0.1:8000').replace(/\/+$/, '');
+      localWs = new WebSocket(`${aiWsBase}/ws/boxes/${activeCamId}`);
+      localWs.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(msg.data) as { cameraId?: string; detections?: DetectionOverlayBox[] };
+          if (parsed.cameraId === activeCamId) {
+            applyDetections(parsed.detections ?? [], true);
+          }
+        } catch {
+          // ignore malformed local packet
+        }
+      };
+    } catch {
+      localWs = null;
+    }
+
     const expiryTimer = setInterval(() => {
       const now = Date.now();
+      if (now - lastLocalAt < 2000) return;
       let changed = false;
       for (const [slug, entry] of boxesBySlug.entries()) {
         if (now - entry.ts > 1200) {
@@ -122,6 +151,7 @@ export function CameraLivePreview({
 
     return () => {
       clearInterval(expiryTimer);
+      localWs?.close();
       socket.disconnect();
     };
   }, [accessToken, activeCamId]);

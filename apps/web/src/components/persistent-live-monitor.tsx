@@ -234,40 +234,74 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
     });
 
     const boxesByCamSlug = new Map<string, Map<string, { boxes: DetectionOverlayBox[]; ts: number }>>();
+    const lastLocalAtByCam = new Map<string, number>();
+
+    const applyDetections = (cameraId: string, incoming: DetectionOverlayBox[], isLocal: boolean) => {
+      if (!activeRef.current) return;
+      const now = Date.now();
+      if (!isLocal && now - (lastLocalAtByCam.get(cameraId) ?? 0) < 2000) {
+        return;
+      }
+      if (isLocal) {
+        lastLocalAtByCam.set(cameraId, now);
+        setLiveBoxesByCamera((prev) => ({
+          ...prev,
+          [cameraId]: incoming,
+        }));
+        return;
+      }
+      const camMap = boxesByCamSlug.get(cameraId) ?? new Map();
+      boxesByCamSlug.set(cameraId, camMap);
+      const grouped = new Map<string, DetectionOverlayBox[]>();
+      for (const d of incoming) {
+        const slug = d.modelSlug || 'default';
+        const list = grouped.get(slug) ?? [];
+        list.push(d);
+        grouped.set(slug, list);
+      }
+      for (const [slug, list] of grouped.entries()) {
+        camMap.set(slug, { boxes: list, ts: now });
+      }
+      for (const [slug, entry] of camMap.entries()) {
+        if (now - entry.ts > 1200) camMap.delete(slug);
+      }
+      const merged = Array.from(camMap.values()).flatMap((e) => e.boxes);
+      setLiveBoxesByCamera((prev) => ({
+        ...prev,
+        [cameraId]: merged,
+      }));
+    };
 
     socket.on(
       'live.detections',
       (evt: { cameraId: string; detections?: DetectionOverlayBox[] }) => {
-        if (!activeRef.current) return;
-        const now = Date.now();
-        const camMap = boxesByCamSlug.get(evt.cameraId) ?? new Map();
-        boxesByCamSlug.set(evt.cameraId, camMap);
-        const incoming = evt.detections ?? [];
-        const grouped = new Map<string, DetectionOverlayBox[]>();
-        for (const d of incoming) {
-          const slug = d.modelSlug || 'default';
-          const list = grouped.get(slug) ?? [];
-          list.push(d);
-          grouped.set(slug, list);
-        }
-        for (const [slug, list] of grouped.entries()) {
-          camMap.set(slug, { boxes: list, ts: now });
-        }
-        for (const [slug, entry] of camMap.entries()) {
-          if (now - entry.ts > 1200) camMap.delete(slug);
-        }
-        const merged = Array.from(camMap.values()).flatMap((e) => e.boxes);
-        setLiveBoxesByCamera((prev) => ({
-          ...prev,
-          [evt.cameraId]: merged,
-        }));
+        applyDetections(evt.cameraId, evt.detections ?? [], false);
       },
     );
+
+    let localWs: WebSocket | null = null;
+    try {
+      const aiWsBase = (process.env.NEXT_PUBLIC_AI_ENGINE_WS_URL ?? 'ws://127.0.0.1:8000').replace(/\/+$/, '');
+      localWs = new WebSocket(`${aiWsBase}/ws/boxes/all`);
+      localWs.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(msg.data) as { cameraId?: string; detections?: DetectionOverlayBox[] };
+          if (parsed.cameraId) {
+            applyDetections(parsed.cameraId, parsed.detections ?? [], true);
+          }
+        } catch {
+          // ignore malformed local packet
+        }
+      };
+    } catch {
+      localWs = null;
+    }
 
     const expiryTimer = setInterval(() => {
       if (!activeRef.current) return;
       const now = Date.now();
       for (const [camId, camMap] of boxesByCamSlug.entries()) {
+        if (now - (lastLocalAtByCam.get(camId) ?? 0) < 2000) continue;
         let changed = false;
         for (const [slug, entry] of camMap.entries()) {
           if (now - entry.ts > 1200) {
@@ -297,6 +331,7 @@ export function PersistentLiveMonitor({ active }: { active: boolean }) {
 
     return () => {
       clearInterval(expiryTimer);
+      localWs?.close();
       socket.disconnect();
     };
   }, [accessToken]);
