@@ -788,6 +788,7 @@ class _ZoneIntrusionMonitor:
         camera_id: str,
         frame_rgb: np.ndarray,
         zones: list[dict],
+        object_boxes: list[dict] | None = None,
     ) -> list[dict]:
         if not zones or frame_rgb.size == 0:
             return []
@@ -796,14 +797,16 @@ class _ZoneIntrusionMonitor:
         curr_gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
         if sub is None:
             sub = cv2.createBackgroundSubtractorMOG2(
-                history=120, varThreshold=60, detectShadows=False
+                history=120, varThreshold=60, detectShadows=True
             )
             self._bg_sub[camera_id] = sub
             self._bg_gray[camera_id] = curr_gray
             self._warmup[camera_id] = 0
 
         bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-        fg = sub.apply(bgr)
+        raw_fg = sub.apply(bgr)
+        # With detectShadows=True, 255 = real foreground, 127 = cast shadow
+        fg = np.where(raw_fg == 255, 255, 0).astype(np.uint8)
         bg_gray = self._bg_gray.get(camera_id)
         if bg_gray is None or bg_gray.shape != curr_gray.shape:
             bg_gray = curr_gray
@@ -819,7 +822,7 @@ class _ZoneIntrusionMonitor:
         fg = cv2.dilate(fg, kernel, iterations=1)
 
         h, w = frame_rgb.shape[:2]
-        if (float(np.count_nonzero(fg > 0)) / float(max(1, h * w))) > 0.75:
+        if (float(np.count_nonzero(fg > 0)) / float(max(1, h * w))) > 0.60:
             # Global lighting/exposure shift across whole frame — not a localized intrusion
             self._bg_gray[camera_id] = 0.75 * bg_gray + 0.25 * curr_gray
             for z in zones:
@@ -828,6 +831,9 @@ class _ZoneIntrusionMonitor:
                     self._hits[(camera_id, zid)] = 0
                     self._entered_at.pop((camera_id, zid), None)
             return []
+
+        curr_edges = np.abs(cv2.Laplacian(curr_gray, cv2.CV_32F, ksize=3))
+        bg_edges = np.abs(cv2.Laplacian(bg_gray, cv2.CV_32F, ksize=3))
 
         now = time.monotonic()
         alerts: list[dict] = []
@@ -863,11 +869,28 @@ class _ZoneIntrusionMonitor:
                 if overlap_pixels > 0
                 else 0.0
             )
+            edge_diff = (
+                float(np.abs(curr_edges[overlap_mask] - bg_edges[overlap_mask]).mean())
+                if overlap_pixels > 0
+                else 0.0
+            )
 
-            if overlap_pct >= threshold_pct and appearance_diff >= 18.0:
+            # Check if a verified YOLO object (person/vehicle) center is inside this polygon
+            yolo_in_zone = False
+            if object_boxes:
+                for ob in object_boxes:
+                    bb = ob.get("bbox")
+                    if bb and _point_in_polygon((bb["x1"] + bb["x2"]) * 0.5, (bb["y1"] + bb["y2"]) * 0.5, pts):
+                        yolo_in_zone = True
+                        break
+
+            # Pure lighting/shadow changes lack structural edge change unless confirmed by YOLO
+            structural_ok = yolo_in_zone or (appearance_diff >= 20.0 and edge_diff >= 10.0)
+
+            if overlap_pct >= threshold_pct and structural_ok:
                 hits = self._hits.get(zkey, 0) + 1
                 self._hits[zkey] = hits
-                if hits < 3:
+                if hits < (2 if yolo_in_zone else 3):
                     continue
                 entered = self._entered_at.setdefault(zkey, now)
                 elapsed = now - entered
@@ -1329,7 +1352,7 @@ class StreamMonitorWorker:
 
         live_boxes: list[dict] = []
         verified_persons: list[dict] | None = None
-        if (person_cfg or ppe_cfg or extinguishers) and self._coco.available:
+        if (person_cfg or ppe_cfg or extinguishers or all_zones) and self._coco.available:
             p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
             raw_persons = await asyncio.to_thread(self._coco.detect_classes, frame, {0}, p_thresh)
             filtered_persons = [
@@ -1369,6 +1392,7 @@ class StreamMonitorWorker:
                     zone_cfg["modelId"],
                     all_zones,
                     frame,
+                    object_boxes=verified_persons,
                     live_boxes_sink=live_boxes,
                 )
             )
@@ -1584,9 +1608,10 @@ class StreamMonitorWorker:
         model_id: str,
         zones: list[dict],
         frame: np.ndarray,
+        object_boxes: list[dict] | None = None,
         live_boxes_sink: list[dict] | None = None,
     ) -> None:
-        zone_alerts = self._zone_monitor.evaluate(camera_id, frame, zones)
+        zone_alerts = self._zone_monitor.evaluate(camera_id, frame, zones, object_boxes=object_boxes)
         if not zone_alerts:
             return
 
