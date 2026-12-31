@@ -1,120 +1,107 @@
-# CamerIQ AI — Factory Windows PC Setup Guide (Step-by-Step)
+# CamerIQ AI — Factory Windows PC 1-Click Setup & Camera URL Guide
 
-This guide is designed so anyone can set up CamerIQ AI on a factory Windows PC in 10–15 minutes.
-
----
-
-## Before You Start
-- The factory **Windows 10 / 11 PC** must be connected to the **same Wi-Fi or LAN network** as the CCTV Cameras / NVR.
-- The PC must have a working **Internet connection**.
-- *No router port-forwarding or static IP is required.*
+Is guide se aap kisi bhi Factory Windows 10/11 PC par **5 minute** mein MediaMTX + AI Engine auto-install, auto-start, aur CCTV cameras connect kar sakte hain.
 
 ---
 
-## Step 1: Download & Install 3 Free Programs
-
-### 1. Git for Windows
-- Download: [git-scm.com/download/win](https://git-scm.com/download/win)
-- Open the installer and click **Next → Next → Install → Finish**.
-
-### 2. Python (3.11 or 3.12 — 64-bit)
-- Download: [python.org/downloads/windows](https://www.python.org/downloads/windows/)
-- **IMPORTANT:** On the first installer screen, check the box **"Add python.exe to PATH"** at the bottom, then click **Install Now**.
-
-### 3. MediaMTX (Video Stream Receiver)
-- Download: [github.com/bluenviron/mediamtx/releases](https://github.com/bluenviron/mediamtx/releases)
-- Scroll down and download **`mediamtx_v..._windows_amd64.zip`**.
-- Right-click the `.zip` file → **Extract All** → extract into **`C:\mediamtx`**.
+## 1. Before You Start
+- Factory Windows PC aur CCTV NVR / IP Cameras **ek hi Wi-Fi ya LAN network** par hone chahiye.
+- PC par **Internet** hona chahiye (VPS `https://api.novyxsolutions.in` se connect karne ke liye).
+- **Dashboard Login:** `https://novyxsolutions.in` (ya `https://clientlogin.novyxsolutions.in`).
 
 ---
 
-## Step 2: Download & Configure CamerIQ AI (Copy-Paste)
+## 2. Camera ki RTSP URL Kaise Banayein?
 
-1. Press the **Windows** key, type **`PowerShell`**, and open it.
-2. Copy and paste these commands one by one and press **Enter**:
+Har CCTV NVR/Camera ki ek RTSP URL hoti hai. **AI aur fast live video ke liye hamesha Sub-Stream (`H.264`, 720p)** use karein.
 
-**1) Download the project:**
-```powershell
-cd C:\
-git clone https://github.com/samprogrammer1/Cameriq-AI.git
+### Standard Format
+```text
+rtsp://USERNAME:PASSWORD@CAMERA_OR_NVR_IP:554/STREAM_PATH
 ```
 
-**2) Save cloud connection settings (`.env`):**
-```powershell
-@"
-API_BASE_URL=https://cameriq-ai-white-meadowlark-2129.fly.dev/api/v1
-SUPER_ADMIN_SECRET=cameriq_super_admin_dev_key
-MEDIAMTX_RTSP_URL=rtsp://localhost:8554
-"@ | Out-File -FilePath C:\Cameriq-AI\.env -Encoding utf8
-```
+### Brand-Wise RTSP URL Examples
 
-**3) Install AI Engine dependencies (one-time, takes 2–3 minutes):**
-```powershell
-cd C:\Cameriq-AI\services\ai-engine
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
+| Brand | Sub-Stream (Recommended for AI) | Main-Stream (High Res) |
+|---|---|---|
+| **CP Plus / Dahua NVR** | `rtsp://admin:PASS@192.168.1.100:554/cam/realmonitor?channel=1&subtype=1` | `.../cam/realmonitor?channel=1&subtype=0` |
+| **Hikvision NVR / IP Cam** | `rtsp://admin:PASS@192.168.1.100:554/Streaming/Channels/102` | `.../Streaming/Channels/101` |
+| **TP-Link Tapo** | `rtsp://USER:PASS@192.168.1.50:554/stream2` | `.../stream1` |
+| **Generic ONVIF** | `rtsp://USER:PASS@192.168.1.60:554/onvif2` | `.../onvif1` |
+
+> **Channel Number Rule:**
+> - **CP Plus / Dahua:** `channel=1` (Camera 1), `channel=2` (Camera 2), `channel=3` (Camera 3)... `subtype=1` matlab Sub-stream.
+> - **Hikvision:** `102` (Camera 1 Sub), `202` (Camera 2 Sub), `302` (Camera 3 Sub)...
+
+### Password mein Special Character ho to Encode Karein (Zaroori!)
+Agar camera password mein `@`, `#`, `$`, ya `&` hai to URL toot jayegi — uski jagah yeh likhein:
+- `#` -> `%23` *(Example: `#sunny5701#` -> `%23sunny5701%23`)*
+- `@` -> `%40` *(Example: `pass@123` -> `pass%40123`)*
+- `$` -> `%24`
+- `&` -> `%26`
+
+**Final Example (CP Plus Channel 1):**
+```text
+rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=1&subtype=1
 ```
 
 ---
 
-## Step 3: Start the Services
+## 3. 1-Click Factory PC Setup (`setup_factory.bat`)
 
-Open **2 PowerShell windows** (keep both minimized, do not close them):
+1. PowerShell ya CMD mein repo clone karein (ya ZIP extract karein) `C:\Cameriq-AI` par:
+   ```powershell
+   git clone https://github.com/samprogrammer1/Cameriq-AI.git C:\Cameriq-AI
+   ```
+2. `C:\Cameriq-AI\scripts\windows\cameras.txt` ko `C:\Cameriq-AI\cameras.txt` par copy karke Notepad mein kholein aur apni **Organization ID** (Super Admin -> `Copy ID` se) + **Cameras** daalein:
+   ```txt
+   ORGANIZATION_ID=61c35dd7-c545-44ab-85d4-5afeba1ab08e
 
-### PowerShell Window 1 (Video Service)
-```powershell
-C:\mediamtx\mediamtx.exe C:\Cameriq-AI\infra\mediamtx\mediamtx.yml
-```
+   factory_gate | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=1&subtype=1
+   main_gate | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=2&subtype=1
+   corner_gate | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=3&subtype=1
+   ```
+3. Ab **`C:\Cameriq-AI\scripts\windows\setup_factory.bat`** par **double-click** karein (Admin permission allow karein).
 
-### PowerShell Window 2 (AI Engine)
-```powershell
-cd C:\Cameriq-AI\services\ai-engine
-.\.venv\Scripts\uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-When you see **`Uvicorn running on http://0.0.0.0:8000`**, the AI Engine is live and connected to the cloud!
-
----
-
-## Step 4: Auto-Start on PC Reboot (Optional, Recommended for 24×7)
-
-So that services start automatically if the PC restarts or power goes out:
-
-1. Search Windows for **`Task Scheduler`** and open it.
-2. Click **Create Basic Task** (right panel):
-   - **Name:** `Cameriq-AI-Engine` → **Next**
-   - **Trigger:** `When the computer starts` → **Next**
-   - **Action:** `Start a program` → **Next**
-   - **Program/script:** `C:\Cameriq-AI\services\ai-engine\.venv\Scripts\uvicorn.exe`
-   - **Add arguments:** `app.main:app --host 0.0.0.0 --port 8000`
-   - **Start in:** `C:\Cameriq-AI\services\ai-engine`
-   - Click **Finish**.
-3. Repeat **Create Basic Task** for MediaMTX:
-   - **Name:** `Cameriq-MediaMTX`
-   - **Trigger:** `When the computer starts`
-   - **Program/script:** `C:\mediamtx\mediamtx.exe`
-   - **Add arguments:** `C:\Cameriq-AI\infra\mediamtx\mediamtx.yml`
-   - **Start in:** `C:\mediamtx`
+### Yeh Script Automatically Kya Karegi?
+- Git aur Python 3.12 install karegi (agar missing hon).
+- MediaMTX (`C:\mediamtx\mediamtx.exe`) download karegi.
+- Python `.venv_win` bana kar AI dependencies install karegi.
+- `C:\Cameriq-AI\.env` aur `C:\mediamtx\mediamtx.yml` auto-generate karegi.
+- Windows Firewall par ports `8000, 8554, 8888, 8889` allow karegi.
+- **`CamerIQ-MediaMTX`** aur **`CamerIQ-AIEngine`** ko Windows Scheduled Task mein register karegi (PC restart par **auto-start** + crash par **auto-restart**).
 
 ---
 
-## Step 5: Add Factory CCTV Cameras on the Cloud Dashboard
+## 4. Dashboard par Camera Kaise Add Karein?
 
-1. Open Chrome or Edge and go to: **`https://camera-ai-project.vercel.app`**
-2. Log in with your account.
-3. Go to **Cameras → + Add Camera**:
-   - **Camera Name:** e.g. `Gate Camera`
-   - **Site:** Select your site
-   - **RTSP / Stream URL** *(always use Sub-Stream with `H.264` for fast performance)*:
-     - **Hikvision:** `rtsp://CAMERA_IP:554/Streaming/Channels/102`
-     - **CP Plus / Dahua:** `rtsp://CAMERA_IP:554/cam/realmonitor?channel=1&subtype=1`
-   - **Username & Password:** Enter your CCTV/NVR username (usually `admin`) and password. *(If the password contains `@`, write `%40` inside the URL.)*
-   - Click **Save Camera**.
-4. Click the **Gear (⚙️)** icon on the camera row and enable the AI models you want (**Fire Detection, Smoke Detection, PPE Helmet, YellowGuard, ExtinguisherGuard**).
-5. Open **Live Monitoring** and **Events & Alerts** to verify live video, bounding boxes, and alerts.
+`cameras.txt` mein jo `path_name` likha hai (jaise `factory_gate`), Dashboard (`https://novyxsolutions.in/dashboard/cameras`) par **+ Add Camera** mein uski **RTSP URL** hamesha yeh hogi:
+
+- `factory_gate` -> `rtsp://127.0.0.1:8554/factory_gate`
+- `main_gate` -> `rtsp://127.0.0.1:8554/main_gate`
+- `corner_gate` -> `rtsp://127.0.0.1:8554/corner_gate`
+
+*(Username/Password fields khaali chhod dein kyunki MediaMTX local `127.0.0.1:8554` par handle karta hai.)*
+
+Phir camera row par **⚙️ AI Config** icon click karke models ON karein (**Person, Fire, Smoke, PPE Helmet, YellowGuard, ExtinguisherGuard**).
 
 ---
 
-## Quick Troubleshooting
-- **`python` is not recognized:** Re-install Python and make sure **"Add python.exe to PATH"** is checked.
-- **No live video:** Ensure PowerShell Window 1 (`mediamtx.exe`) is running and the CCTV camera codec is set to **`H.264`**.
-- **No AI alerts:** Ensure PowerShell Window 2 (`uvicorn`) is running and the camera's **⚙️ AI Config** models are enabled.
+## 5. Baad Mein Naya Camera Add Karna Ho To
+
+1. `C:\Cameriq-AI\cameras.txt` mein nayi line add karein (jaise `store_room | rtsp://...`).
+2. **`C:\Cameriq-AI\scripts\windows\update_cameras.bat`** par **double-click** karein.
+3. Dashboard par `rtsp://127.0.0.1:8554/store_room` add kar dein.
+
+---
+
+## 6. Logs & Quick Troubleshooting
+
+- **AI Engine Logs:** `C:\Cameriq-AI\logs\ai-engine.log`
+- **MediaMTX Streams Check:**
+  ```powershell
+  curl.exe http://127.0.0.1:9997/v3/paths/list
+  ```
+  - `"ready": true` aur `"hlsSession"` dikhe to video browser mein chal raha hai.
+  - `"rtspSession"` dikhe to AI Engine stream padh raha hai.
+- **Best Accuracy Tip:** NVR/Camera settings mein Sub-Stream codec **`H.264`** rakhein (`H.265` se frame-drop artifacts aate hain).
