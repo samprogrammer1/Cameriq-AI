@@ -146,8 +146,13 @@ if (-not (Test-Path "$VenvDir\Scripts\uvicorn.exe")) {
 Write-Host "Syncing Python dependencies..."
 & "$VenvDir\Scripts\pip.exe" install -q -r "$RepoDir\services\ai-engine\requirements.txt"
 
-# 5. Configure .env
+# 5. Resolve cameras.txt & configure .env
+$CamFile = Resolve-CamerasFile
 $EnvFile = "$RepoDir\.env"
+if (-not $OrgId -and (Test-Path $CamFile)) {
+    $camOrgMatch = Select-String -Path $CamFile -Pattern "^\s*ORGANIZATION_ID\s*=\s*(.+)$" | Select-Object -First 1
+    if ($camOrgMatch) { $OrgId = $camOrgMatch.Matches.Groups[1].Value.Trim().Trim('"').Trim("'") }
+}
 if (-not $OrgId -and (Test-Path $EnvFile)) {
     $match = Select-String -Path $EnvFile -Pattern "^ORGANIZATION_ID=(.+)$" | Select-Object -First 1
     if ($match) { $OrgId = $match.Matches.Groups[1].Value.Trim().Trim('"') }
@@ -164,7 +169,6 @@ ORGANIZATION_ID=$OrgId
 Write-Host "[OK] Saved $EnvFile" -ForegroundColor Green
 
 # 6. Generate mediamtx.yml from untracked C:\Cameriq-AI\cameras.txt
-$CamFile = Resolve-CamerasFile
 Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
 
 # 7. Create runner batch script outside git-tracked paths + logs directory

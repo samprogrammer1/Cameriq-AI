@@ -1,4 +1,7 @@
 # CamerIQ AI - Factory Camera List
+# (Optional) Client ki Organization ID yahan likhein taaki setup bina pooche auto-save ho:
+# ORGANIZATION_ID=61c35dd7-c545-44ab-85d4-5afeba1ab08e
+#
 # Har line me ek camera likhein: path_name | rtsp_url
 # Note: Password me '#' ho to '%23' likhein (e.g. #sunny5701# -> %23sunny5701%23)
 
