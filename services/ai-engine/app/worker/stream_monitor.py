@@ -1137,11 +1137,12 @@ class _ExtinguisherMonitor:
                 person_boxes and any(_bbox_iou(roi_box, p["bbox"]) > 0.05 for p in person_boxes)
             )
             # Passing person gets grace window before firing VISIBILITY_LOST; unoccluded removal confirms in <=1s
-            effective_thresh = (
-                max(thresh_sec, 6.0)
-                if person_occluding
-                else min(thresh_sec, 1.0)
-            )
+            if person_boxes is None:
+                effective_thresh = thresh_sec
+            elif person_occluding:
+                effective_thresh = max(thresh_sec, 6.0)
+            else:
+                effective_thresh = min(thresh_sec, 1.0)
 
             if vis_score < 0.55 or edge_sim < 0.40:
                 since = self._missing_since.setdefault(ekey, now)
