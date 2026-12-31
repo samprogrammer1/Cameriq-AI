@@ -394,7 +394,10 @@ def has_luminous_fire_core(
     if green_ratio > 0.35:
         return False
 
-    return core_pixels >= 10 and halo_pixels >= 8 and core_ratio >= 0.015 and halo_ratio >= 0.012
+    if float(np.percentile(r, 98)) < 245.0:
+        return False
+
+    return core_pixels >= 12 and halo_pixels >= 10 and core_ratio >= 0.020 and halo_ratio >= 0.015
 
 
 def is_flickering_flame(
@@ -684,14 +687,41 @@ def _box_in_exclusion(bbox: dict[str, float], exclusion_zones: list[dict]) -> bo
     return False
 
 
-def _is_valid_person_box(bbox: dict[str, float]) -> bool:
+def _is_valid_person_box(bbox: dict[str, float], confidence: float = 1.0) -> bool:
     bw = max(0.0, bbox["x2"] - bbox["x1"])
     bh = max(0.0, bbox["y2"] - bbox["y1"])
     area = bw * bh
     if area < 0.0015 or area > 0.90:
         return False
     aspect = bw / max(1e-5, bh)
-    return 0.12 <= aspect <= 1.65
+    if aspect < 0.12 or aspect > 1.65:
+        return False
+    # Narrow vertical strips (tree trunks, poles) require high confidence
+    if aspect < 0.24 and confidence < 0.72:
+        return False
+    # High-elevation small/medium boxes (tree canopies, roofs) require high confidence
+    if bbox["y2"] < 0.45 and area < 0.04 and confidence < 0.68:
+        return False
+    return True
+
+
+def _is_foliage_box(frame_rgb: np.ndarray, bbox: dict[str, float], confidence: float) -> bool:
+    """Reject medium-confidence person boxes dominated by green tree foliage."""
+    if confidence >= 0.74 or frame_rgb.size == 0:
+        return False
+    h, w = frame_rgb.shape[:2]
+    x1 = max(0, int(bbox["x1"] * w))
+    y1 = max(0, int(bbox["y1"] * h))
+    x2 = min(w, max(x1 + 2, int(bbox["x2"] * w)))
+    y2 = min(h, max(y1 + 2, int(bbox["y2"] * h)))
+    roi = frame_rgb[y1:y2, x1:x2]
+    if roi.size == 0:
+        return False
+    r = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    b = roi[:, :, 2].astype(np.int16)
+    green_ratio = float(np.count_nonzero((g > r + 6) & (g > b + 6))) / float(max(1, roi.shape[0] * roi.shape[1]))
+    return green_ratio >= 0.45
 
 
 def _bbox_iou(a: dict[str, float], b: dict[str, float]) -> float:
@@ -707,15 +737,26 @@ def _bbox_iou(a: dict[str, float], b: dict[str, float]) -> float:
     return inter / max(1e-6, area_a + area_b - inter)
 
 
+def _box_overlap_ratio(inner: dict[str, float], outer: dict[str, float]) -> float:
+    """Fraction of `inner` box area covered by `outer` box."""
+    ix1 = max(inner["x1"], outer["x1"])
+    iy1 = max(inner["y1"], outer["y1"])
+    ix2 = min(inner["x2"], outer["x2"])
+    iy2 = min(inner["y2"], outer["y2"])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_inner = max(1e-6, (inner["x2"] - inner["x1"]) * (inner["y2"] - inner["y1"]))
+    return inter / area_inner
+
+
 class _TemporalBoxTracker:
-    """IoU + velocity-predicted smoothing so boxes stay locked on forward/backward moving persons."""
+    """IoU + velocity-predicted smoothing with static false-positive suppression."""
 
     def __init__(self, iou_thresh: float = 0.08, alpha: float = 0.86) -> None:
         self._iou_thresh = iou_thresh
         self._alpha = alpha
         self._tracks: dict[str, list[dict]] = {}
 
-    def update(self, camera_id: str, detections: list[dict], high_conf_pass: float = 0.44) -> list[dict]:
+    def update(self, camera_id: str, detections: list[dict], high_conf_pass: float = 0.68) -> list[dict]:
         prev = self._tracks.get(camera_id, [])
         now = time.monotonic()
         prev = [t for t in prev if (now - t["ts"]) < 2.0]
@@ -761,12 +802,31 @@ class _TemporalBoxTracker:
                     "y2": round(max(0.0, min(1.0, a * (pred_cy + bh * 0.5) + (1.0 - a) * pb["y2"])), 4),
                 }
                 hits = tr["hits"] + 1
+                anchor = tr.get("anchor", box)
+                if _bbox_iou(box, anchor) >= 0.82:
+                    static_since = tr.get("static_since", now)
+                else:
+                    anchor = box
+                    static_since = now
             else:
                 smooth = box
                 hits = 1
+                anchor = box
+                static_since = now
 
-            next_tracks.append({"bbox": smooth, "raw": box, "hits": hits, "ts": now})
-            if hits >= 2 or det["confidence"] >= high_conf_pass:
+            next_tracks.append(
+                {
+                    "bbox": smooth,
+                    "raw": box,
+                    "hits": hits,
+                    "ts": now,
+                    "anchor": anchor,
+                    "static_since": static_since,
+                }
+            )
+            # Suppress completely stationary <0.78 detections (tree trunks, poles) after 8s
+            is_static_fp = (now - static_since) >= 8.0 and det["confidence"] < 0.78
+            if not is_static_fp and (hits >= 2 or det["confidence"] >= high_conf_pass):
                 confirmed.append({**det, "bbox": smooth})
 
         self._tracks[camera_id] = next_tracks
@@ -1076,10 +1136,14 @@ class _ExtinguisherMonitor:
             person_occluding = bool(
                 person_boxes and any(_bbox_iou(roi_box, p["bbox"]) > 0.05 for p in person_boxes)
             )
-            # If no person is blocking the ROI and structural/edge similarity dropped clearly, confirm removal in <=1s
-            effective_thresh = min(thresh_sec, 1.0) if (person_boxes is not None and not person_occluding) else thresh_sec
+            # Passing person gets grace window before firing VISIBILITY_LOST; unoccluded removal confirms in <=1s
+            effective_thresh = (
+                max(thresh_sec, 6.0)
+                if person_occluding
+                else min(thresh_sec, 1.0)
+            )
 
-            if vis_score < 0.50:
+            if vis_score < 0.55 or edge_sim < 0.40:
                 since = self._missing_since.setdefault(ekey, now)
                 elapsed = now - since
                 is_lost = elapsed >= effective_thresh
@@ -1291,24 +1355,45 @@ class StreamMonitorWorker:
         configs: list[dict] = cam.get("configs", [])
         monitoring_zones: list[dict] = list(cam.get("monitoringZones") or [])
 
-        # Also include any detectionZones drawn directly in Camera AI Config
+        # Include detectionZones for zone-based models; route extinguisher-guard-v1 zones to ExtinguisherMonitor
         config_zones: list[dict] = []
+        extinguishers: list[dict] = list(cam.get("extinguishers") or [])
         for cfg in configs:
-            for z in cfg.get("detectionZones") or []:
-                if isinstance(z, dict) and len(z.get("points") or []) >= 3:
+            slug = str(cfg.get("modelSlug", "cfg"))
+            for idx, z in enumerate(cfg.get("detectionZones") or []):
+                pts = z.get("points") if isinstance(z, dict) else None
+                if not isinstance(pts, list) or len(pts) < 3:
+                    continue
+                if slug == "extinguisher-guard-v1":
+                    xs = [float(p.get("x", 0.0)) for p in pts]
+                    ys = [float(p.get("y", 0.0)) for p in pts]
+                    z_name = str(z.get("name") or f"Zone {idx + 1}")
+                    extinguishers.append(
+                        {
+                            "id": f"zone:{camera_id}:{z_name}",
+                            "stationCode": z_name,
+                            "bbox": {
+                                "x1": max(0.0, min(xs)),
+                                "y1": max(0.0, min(ys)),
+                                "x2": min(1.0, max(xs)),
+                                "y2": min(1.0, max(ys)),
+                            },
+                            "visibilityThresholdSec": 2.0,
+                        }
+                    )
+                else:
                     config_zones.append(
                         {
-                            "id": f"{cfg.get('modelSlug', 'cfg')}:{z.get('name', 'zone')}",
+                            "id": f"{slug}:{z.get('name', 'zone')}",
                             "name": z.get("name", "Detection Zone"),
                             "zoneType": "RESTRICTED",
                             "minOverlapPct": 20,
                             "maxDurationSec": 0,
-                            "points": z["points"],
+                            "points": pts,
                         }
                     )
 
         all_zones = monitoring_zones + config_zones
-        extinguishers: list[dict] = list(cam.get("extinguishers") or [])
         fire_cfg = next((c for c in configs if c.get("modelSlug") == "fire-detector-v1"), None)
         smoke_cfg = next((c for c in configs if c.get("modelSlug") == "smoke-detector-v1"), None)
         ext_cfg = next((c for c in configs if c.get("modelSlug") == "extinguisher-guard-v1"), None)
@@ -1352,13 +1437,15 @@ class StreamMonitorWorker:
 
         live_boxes: list[dict] = []
         verified_persons: list[dict] | None = None
-        if (person_cfg or ppe_cfg or extinguishers or all_zones) and self._coco.available:
+        if (person_cfg or ppe_cfg or extinguishers or all_zones or fire_cfg) and self._coco.available:
             p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
             raw_persons = await asyncio.to_thread(self._coco.detect_classes, frame, {0}, p_thresh)
             filtered_persons = [
                 h
                 for h in raw_persons
-                if _is_valid_person_box(h["bbox"]) and not _box_in_exclusion(h["bbox"], exclusion_zones)
+                if _is_valid_person_box(h["bbox"], h["confidence"])
+                and not _is_foliage_box(frame, h["bbox"], h["confidence"])
+                and not _box_in_exclusion(h["bbox"], exclusion_zones)
             ]
             verified_persons = self._person_tracker.update(camera_id, filtered_persons)
 
@@ -1376,6 +1463,7 @@ class StreamMonitorWorker:
                     frame,
                     allow_smoke=bool(smoke_cfg),
                     allow_fire=bool(fire_cfg),
+                    person_boxes=verified_persons,
                     exclusion_zones=exclusion_zones,
                     live_boxes_sink=live_boxes,
                 )
@@ -1495,6 +1583,7 @@ class StreamMonitorWorker:
         frame: np.ndarray,
         allow_smoke: bool = False,
         allow_fire: bool = True,
+        person_boxes: list[dict] | None = None,
         exclusion_zones: list[dict] | None = None,
         live_boxes_sink: list[dict] | None = None,
     ) -> None:
@@ -1508,6 +1597,17 @@ class StreamMonitorWorker:
         if not confirmed:
             return
         if bbox and exclusion_zones and _box_in_exclusion(bbox, exclusion_zones):
+            return
+
+        label = self._last_label.get(camera_id, "fire")
+        if (
+            label == "fire"
+            and bbox
+            and person_boxes
+            and confidence < 0.88
+            and any(_box_overlap_ratio(bbox, p["bbox"]) >= 0.40 for p in person_boxes)
+        ):
+            self._consecutive_hits[(camera_id, "fire-detector-v1")] = 0
             return
 
         area_ratio = (

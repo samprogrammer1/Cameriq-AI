@@ -1,0 +1,7 @@
+# CamerIQ AI - Factory Camera List
+# Har line me ek camera likhein: path_name | rtsp_url
+# Note: Password me '#' ho to '%23' likhein (e.g. #sunny5701# -> %23sunny5701%23)
+
+factory_gate | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=1&subtype=1
+# factory_cam_2 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=2&subtype=1
+# factory_cam_3 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=3&subtype=1

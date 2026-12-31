@@ -1,0 +1,207 @@
+param(
+    [switch]$OnlyCameras,
+    [string]$OrgId = ""
+)
+
+$ErrorActionPreference = "Stop"
+$RepoDir = "C:\Cameriq-AI"
+$MediaMtxDir = "C:\mediamtx"
+$MediaMtxExe = "$MediaMtxDir\mediamtx.exe"
+$MediaMtxYml = "$MediaMtxDir\mediamtx.yml"
+$LogDir = "$RepoDir\logs"
+$LocalCamerasFile = "$RepoDir\cameras.txt"
+$TemplateCamerasFile = "$PSScriptRoot\cameras.txt"
+if (-not (Test-Path $TemplateCamerasFile)) {
+    $TemplateCamerasFile = "$RepoDir\scripts\windows\cameras.txt"
+}
+
+function Resolve-CamerasFile {
+    if (Test-Path $LocalCamerasFile) { return $LocalCamerasFile }
+    if (Test-Path $TemplateCamerasFile) {
+        New-Item -ItemType Directory -Force -Path $RepoDir | Out-Null
+        Copy-Item $TemplateCamerasFile $LocalCamerasFile -Force
+        return $LocalCamerasFile
+    }
+    return $TemplateCamerasFile
+}
+
+function Write-MediaMtxConfig {
+    param([string]$CamFile, [string]$OutYml)
+    $pathsBlock = ""
+    if (Test-Path $CamFile) {
+        Get-Content $CamFile | ForEach-Object {
+            $line = $_.Trim()
+            if ($line -and -not $line.StartsWith("#") -and $line.Contains("|")) {
+                $parts = $line.Split("|", 2)
+                $name = $parts[0].Trim()
+                $url = $parts[1].Trim()
+                if ($name -and $url) {
+                    $pathsBlock += "  ${name}:`n    source: ${url}`n    sourceOnDemand: yes`n"
+                }
+            }
+        }
+    }
+    if (-not $pathsBlock) {
+        $pathsBlock = "  all_others:`n"
+    } else {
+        $pathsBlock += "  all_others:`n"
+    }
+
+    $yml = @"
+logLevel: info
+rtsp: yes
+rtspAddress: :8554
+hls: yes
+hlsAddress: :8888
+hlsVariant: lowLatency
+hlsSegmentDuration: 500ms
+hlsPartDuration: 200ms
+hlsSegmentCount: 7
+hlsAllowOrigins: ['*']
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigins: ['*']
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+webrtcIPsFromInterfaces: yes
+webrtcAdditionalHosts:
+  - 127.0.0.1
+api: yes
+apiAddress: :9997
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+
+paths:
+$pathsBlock
+"@
+    New-Item -ItemType Directory -Force -Path $MediaMtxDir | Out-Null
+    [System.IO.File]::WriteAllText($OutYml, $yml, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[OK] Updated $OutYml from $CamFile" -ForegroundColor Green
+}
+
+if ($OnlyCameras) {
+    $CamFile = Resolve-CamerasFile
+    Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
+    Stop-Process -Name mediamtx -Force -ErrorAction SilentlyContinue
+    Start-ScheduledTask -TaskName "CamerIQ-MediaMTX" -ErrorAction SilentlyContinue
+    Write-Host "[OK] CamerIQ-MediaMTX restarted with updated cameras!" -ForegroundColor Green
+    exit 0
+}
+
+Write-Host "=== CamerIQ AI Factory 1-Click Installer ===" -ForegroundColor Cyan
+
+# 1. Install Git & Python 3.12 if missing
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing Git..."
+    winget install Git.Git -e --accept-source-agreements --accept-package-agreements
+    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+}
+$pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } elseif (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { $null }
+if (-not $pyCmd) {
+    Write-Host "Installing Python 3.12..."
+    winget install Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
+    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+    $pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
+}
+
+# 2. Download MediaMTX if missing
+if (-not (Test-Path $MediaMtxExe)) {
+    Write-Host "Downloading MediaMTX..."
+    New-Item -ItemType Directory -Force -Path $MediaMtxDir | Out-Null
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/bluenviron/mediamtx/releases/latest"
+    $asset = $release.assets | Where-Object { $_.name -like "*windows_amd64.zip" } | Select-Object -First 1
+    $zipPath = "$MediaMtxDir\mediamtx.zip"
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+    Expand-Archive -Path $zipPath -DestinationPath $MediaMtxDir -Force
+    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+    Write-Host "[OK] MediaMTX installed to $MediaMtxExe" -ForegroundColor Green
+}
+
+# 3. Clone or update C:\Cameriq-AI
+if (-not (Test-Path "$RepoDir\.git")) {
+    Write-Host "Cloning CamerIQ-AI to $RepoDir..."
+    git clone https://github.com/samprogrammer1/Cameriq-AI.git $RepoDir
+} else {
+    Write-Host "Updating CamerIQ-AI..."
+    git -C $RepoDir pull
+}
+
+# 4. Python venv & dependencies
+$VenvDir = "$RepoDir\services\ai-engine\.venv_win"
+if (Test-Path "$RepoDir\services\ai-engine\.venv\Scripts\uvicorn.exe") {
+    $VenvDir = "$RepoDir\services\ai-engine\.venv"
+}
+if (-not (Test-Path "$VenvDir\Scripts\uvicorn.exe")) {
+    Write-Host "Creating Python virtual environment..."
+    & $pyCmd -m venv $VenvDir
+}
+Write-Host "Syncing Python dependencies..."
+& "$VenvDir\Scripts\pip.exe" install -q -r "$RepoDir\services\ai-engine\requirements.txt"
+
+# 5. Configure .env
+$EnvFile = "$RepoDir\.env"
+if (-not $OrgId -and (Test-Path $EnvFile)) {
+    $match = Select-String -Path $EnvFile -Pattern "^ORGANIZATION_ID=(.+)$" | Select-Object -First 1
+    if ($match) { $OrgId = $match.Matches.Groups[1].Value.Trim().Trim('"') }
+}
+if (-not $OrgId) {
+    $OrgId = Read-Host "Enter Client ORGANIZATION_ID (copy from Super Admin -> Copy ID)"
+}
+$envContent = @"
+API_BASE_URL=https://api.novyxsolutions.in/api/v1
+SUPER_ADMIN_SECRET=cameriq_super_admin_dev_key
+ORGANIZATION_ID=$OrgId
+"@
+[System.IO.File]::WriteAllText($EnvFile, $envContent, [System.Text.UTF8Encoding]::new($false))
+Write-Host "[OK] Saved $EnvFile" -ForegroundColor Green
+
+# 6. Generate mediamtx.yml from untracked C:\Cameriq-AI\cameras.txt
+$CamFile = Resolve-CamerasFile
+Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
+
+# 7. Create runner batch script outside git-tracked paths + logs directory
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$RunAiBat = "$RepoDir\run_ai_engine.bat"
+$batContent = @"
+@echo off
+cd /d C:\Cameriq-AI
+for /f "usebackq eol=# tokens=1,* delims==" %%A in ("C:\Cameriq-AI\.env") do set "%%A=%%B"
+"$VenvDir\Scripts\uvicorn.exe" app.main:app --app-dir services\ai-engine --host 0.0.0.0 --port 8000 >> "C:\Cameriq-AI\logs\ai-engine.log" 2>&1
+"@
+[System.IO.File]::WriteAllText($RunAiBat, $batContent, [System.Text.ASCIIEncoding]::new())
+
+# 8. Ensure local Firewall allows MediaMTX & AI Engine ports
+netsh advfirewall firewall show rule name="CamerIQ AI Edge" >$null 2>&1
+if ($LASTEXITCODE -ne 0) {
+    netsh advfirewall firewall add rule name="CamerIQ AI Edge" dir=in action=allow protocol=TCP localport=8000,8554,8888,8889 >$null 2>&1
+}
+
+# 9. Register Windows Auto-Start Scheduled Tasks (Boot + Auto-Restart)
+$Trigger = New-ScheduledTaskTrigger -AtStartup
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
+$Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+
+$ActionMtx = New-ScheduledTaskAction -Execute $MediaMtxExe -Argument $MediaMtxYml -WorkingDirectory $MediaMtxDir
+Register-ScheduledTask -TaskName "CamerIQ-MediaMTX" -Action $ActionMtx -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+
+$ActionAi = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunAiBat`"" -WorkingDirectory $RepoDir
+Register-ScheduledTask -TaskName "CamerIQ-AIEngine" -Action $ActionAi -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+
+# 10. Start services immediately
+Stop-Process -Name mediamtx,uvicorn,python -Force -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName "CamerIQ-MediaMTX"
+Start-ScheduledTask -TaskName "CamerIQ-AIEngine"
+
+Write-Host ""
+Write-Host "=== SETUP COMPLETE! ===" -ForegroundColor Green
+Write-Host "Both CamerIQ-MediaMTX and CamerIQ-AIEngine are running and set to AUTO-START on Windows boot!"
+Write-Host "Logs: C:\Cameriq-AI\logs\ai-engine.log"
+Write-Host "To add more cameras later: edit C:\Cameriq-AI\cameras.txt and double-click update_cameras.bat"
