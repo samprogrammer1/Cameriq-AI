@@ -53,8 +53,44 @@ def classify_severity(
     return "MEDIUM"
 
 
+def _preferred_onnx_providers() -> list[str]:
+    try:
+        import onnxruntime as ort
+
+        avail = set(ort.get_available_providers())
+    except Exception:
+        return ["CPUExecutionProvider"]
+    preferred = [
+        p
+        for p in (
+            "CUDAExecutionProvider",
+            "DmlExecutionProvider",
+            "OpenVINOExecutionProvider",
+            "CPUExecutionProvider",
+        )
+        if p in avail
+    ]
+    return preferred or ["CPUExecutionProvider"]
+
+
+def _letterbox_rgb(
+    frame_rgb: np.ndarray, target_w: int, target_h: int
+) -> tuple[np.ndarray, int, int, int, int]:
+    """Resize preserving aspect ratio with 114-gray padding so 16:9 CCTV frames are not squashed."""
+    h, w = frame_rgb.shape[:2]
+    scale = min(target_w / max(1, w), target_h / max(1, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    resized = cv2.resize(frame_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    pad_x = (target_w - nw) // 2
+    pad_y = (target_h - nh) // 2
+    canvas = np.full((target_h, target_w, 3), 114, dtype=np.uint8)
+    canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+    return canvas, pad_x, pad_y, nw, nh
+
+
 class YoloOnnxFireDetector:
-    """YOLOv8/YOLO11 ONNX Fire & Smoke detector (runs on CPU via onnxruntime)."""
+    """YOLOv8/YOLO11 ONNX Fire & Smoke detector (auto-uses GPU/OpenVINO when available)."""
 
     def __init__(self, model_path: str) -> None:
         self.session = None
@@ -68,7 +104,7 @@ class YoloOnnxFireDetector:
                 import ast
                 import onnxruntime as ort
 
-                self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                self.session = ort.InferenceSession(str(path), providers=_preferred_onnx_providers())
                 inp = self.session.get_inputs()[0]
                 self.input_name = inp.name
                 if len(inp.shape) == 4:
@@ -105,8 +141,8 @@ class YoloOnnxFireDetector:
         if not self.available or frame_rgb.size == 0 or (not allow_fire and not allow_smoke):
             return False, 0.0, None, "fire"
 
-        resized = cv2.resize(frame_rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-        blob = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+        letterboxed, pad_x, pad_y, nw, nh = _letterbox_rgb(frame_rgb, self.input_w, self.input_h)
+        blob = (letterboxed.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
         outputs = self.session.run(None, {self.input_name: blob})  # type: ignore[union-attr]
         preds = np.squeeze(outputs[0])
         if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
@@ -145,10 +181,10 @@ class YoloOnnxFireDetector:
             return False, 0.0, None, "fire"
 
         cx, cy, bw, bh = boxes_xywh[idx]
-        x1 = max(0.0, min(1.0, float((cx - bw / 2.0) / self.input_w)))
-        y1 = max(0.0, min(1.0, float((cy - bh / 2.0) / self.input_h)))
-        x2 = max(0.0, min(1.0, float((cx + bw / 2.0) / self.input_w)))
-        y2 = max(0.0, min(1.0, float((cy + bh / 2.0) / self.input_h)))
+        x1 = max(0.0, min(1.0, float(((cx - bw / 2.0) - pad_x) / nw)))
+        y1 = max(0.0, min(1.0, float(((cy - bh / 2.0) - pad_y) / nh)))
+        x2 = max(0.0, min(1.0, float(((cx + bw / 2.0) - pad_x) / nw)))
+        y2 = max(0.0, min(1.0, float(((cy + bh / 2.0) - pad_y) / nh)))
         if x2 <= x1 or y2 <= y1:
             return False, 0.0, None, label
 
@@ -182,7 +218,7 @@ class YoloOnnxCocoDetector:
             try:
                 import onnxruntime as ort
 
-                self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                self.session = ort.InferenceSession(str(path), providers=_preferred_onnx_providers())
                 inp = self.session.get_inputs()[0]
                 self.input_name = inp.name
                 if len(inp.shape) == 4:
@@ -208,13 +244,13 @@ class YoloOnnxCocoDetector:
         frame_rgb: np.ndarray,
         target_class_ids: set[int],
         confidence_threshold: float = 0.45,
-        max_boxes: int = 5,
+        max_boxes: int = 30,
     ) -> list[dict]:
         if not self.available or frame_rgb.size == 0 or not target_class_ids:
             return []
 
-        resized = cv2.resize(frame_rgb, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-        blob = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+        letterboxed, pad_x, pad_y, nw, nh = _letterbox_rgb(frame_rgb, self.input_w, self.input_h)
+        blob = (letterboxed.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
         outputs = self.session.run(None, {self.input_name: blob})  # type: ignore[union-attr]
         preds = np.squeeze(outputs[0])
         if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
@@ -228,11 +264,11 @@ class YoloOnnxCocoDetector:
         best_classes = class_scores.argmax(axis=1)
         best_scores = class_scores.max(axis=1)
 
-        # Close-up webcam upper-body typically scores 0.35-0.75 on COCO YOLOv8n
+        # Close-up/distant CCTV persons typically score 0.28-0.85 on COCO YOLOv8n
         thresh = (
             0.28
             if (self.close_up_person_boost and 0 in target_class_ids)
-            else max(0.45, confidence_threshold)
+            else max(0.40, confidence_threshold)
         )
         cls_mask = np.isin(best_classes, list(target_class_ids)) & (best_scores >= thresh)
         indices = np.where(cls_mask)[0]
@@ -244,10 +280,10 @@ class YoloOnnxCocoDetector:
             nms_meta: list[tuple[int, float, dict[str, float]]] = []
             for idx in indices:
                 cx, cy, bw, bh = boxes_xywh[idx]
-                x1 = max(0.0, min(1.0, float((cx - bw / 2.0) / self.input_w)))
-                y1 = max(0.0, min(1.0, float((cy - bh / 2.0) / self.input_h)))
-                x2 = max(0.0, min(1.0, float((cx + bw / 2.0) / self.input_w)))
-                y2 = max(0.0, min(1.0, float((cy + bh / 2.0) / self.input_h)))
+                x1 = max(0.0, min(1.0, float(((cx - bw / 2.0) - pad_x) / nw)))
+                y1 = max(0.0, min(1.0, float(((cy - bh / 2.0) - pad_y) / nh)))
+                x2 = max(0.0, min(1.0, float(((cx + bw / 2.0) - pad_x) / nw)))
+                y2 = max(0.0, min(1.0, float(((cy + bh / 2.0) - pad_y) / nh)))
                 if x2 <= x1 or y2 <= y1:
                     continue
                 score = float(best_scores[idx])
@@ -1009,23 +1045,31 @@ class StreamMonitorWorker:
         self._running = True
         worker_key = _load_super_admin_secret()
         headers = {"x-super-admin-key": worker_key}
+        cached_streams: list[dict] = []
+        last_streams_fetch = 0.0
 
         async with httpx.AsyncClient(timeout=15.0) as client:
             while self._running:
                 try:
-                    resp = await client.get(f"{settings.api_base_url}/ai-models/active-streams", headers=headers)
-                    if resp.status_code == 200:
-                        streams = resp.json()
-                        for cam in streams:
-                            await self._process_camera(client, headers, cam)
+                    now = time.monotonic()
+                    if not cached_streams or (now - last_streams_fetch) >= 15.0:
+                        resp = await client.get(f"{settings.api_base_url}/ai-models/active-streams", headers=headers)
+                        if resp.status_code == 200:
+                            cached_streams = resp.json()
+                            last_streams_fetch = now
+                        elif resp.status_code in (401, 403):
+                            logger.warning("AI Worker auth rejected (%s) — check SUPER_ADMIN_SECRET", resp.status_code)
+                    if cached_streams:
+                        await asyncio.gather(
+                            *(self._process_camera(client, headers, cam) for cam in cached_streams),
+                            return_exceptions=True,
+                        )
                         await self._flush_heartbeats(client, headers)
-                    elif resp.status_code in (401, 403):
-                        logger.warning("AI Worker auth rejected (%s) — check SUPER_ADMIN_SECRET", resp.status_code)
                 except Exception as exc:
                     logger.debug("Stream monitor poll error: %s", exc)
 
                 any_candidate = any(v > 0 for v in self._consecutive_hits.values())
-                await asyncio.sleep(0.25 if any_candidate else 0.75)
+                await asyncio.sleep(0.20 if any_candidate else 0.35)
 
     def stop(self) -> None:
         self._running = False
@@ -1086,49 +1130,65 @@ class StreamMonitorWorker:
 
         self._record_camera_heartbeat(camera_id, True)
 
-        doctor_report = CameraDoctorAnalyzer().analyze(camera_id, frame)
+        doctor_report = await asyncio.to_thread(CameraDoctorAnalyzer().analyze, camera_id, frame)
         if doctor_report.obstruction_detected:
             logger.info("Skipping AI on obstructed/blank camera %s", camera_id)
             return
 
+        tasks = []
         if fire_cfg or smoke_cfg:
             active_fire_cfg = fire_cfg or smoke_cfg
             assert active_fire_cfg is not None
-            await self._run_fire_check(
-                client,
-                headers,
-                camera_id,
-                organization_id,
-                active_fire_cfg,
-                frame,
-                allow_smoke=bool(smoke_cfg),
-                allow_fire=bool(fire_cfg),
+            tasks.append(
+                self._run_fire_check(
+                    client,
+                    headers,
+                    camera_id,
+                    organization_id,
+                    active_fire_cfg,
+                    frame,
+                    allow_smoke=bool(smoke_cfg),
+                    allow_fire=bool(fire_cfg),
+                )
             )
 
         if all_zones and configs:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
-            await self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
+            tasks.append(
+                self._run_zone_check(client, headers, camera_id, organization_id, zone_cfg["modelId"], all_zones, frame)
+            )
 
         if extinguishers and configs:
             effective_ext_cfg = ext_cfg or configs[0]
-            await self._run_extinguisher_check(
-                client, headers, camera_id, organization_id, effective_ext_cfg["modelId"], extinguishers, frame
+            tasks.append(
+                self._run_extinguisher_check(
+                    client, headers, camera_id, organization_id, effective_ext_cfg["modelId"], extinguishers, frame
+                )
             )
 
         if person_cfg and self._coco.available:
-            await self._run_coco_check(
-                client, headers, camera_id, organization_id, person_cfg, {0}, frame
+            tasks.append(
+                self._run_coco_check(
+                    client, headers, camera_id, organization_id, person_cfg, {0}, frame
+                )
             )
 
         if vehicle_cfg and self._coco.available:
-            await self._run_coco_check(
-                client, headers, camera_id, organization_id, vehicle_cfg, {2, 3, 5, 7}, frame
+            tasks.append(
+                self._run_coco_check(
+                    client, headers, camera_id, organization_id, vehicle_cfg, {2, 3, 5, 7}, frame
+                )
             )
 
         if ppe_cfg and self._ppe.available:
-            await self._run_ppe_check(
-                client, headers, camera_id, organization_id, ppe_cfg, frame
+            tasks.append(
+                self._run_ppe_check(
+                    client, headers, camera_id, organization_id, ppe_cfg, frame
+                )
             )
+
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_fire_check(
         self,
@@ -1342,7 +1402,7 @@ class StreamMonitorWorker:
         model_slug = str(cfg.get("modelSlug", "person-detector-v1"))
         now = time.monotonic()
         ckey = (camera_id, model_slug)
-        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.9:
+        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
             return
         self._last_coco_at[ckey] = now
 
@@ -1500,7 +1560,7 @@ class StreamMonitorWorker:
         """Runs YOLO26n Helmet/PPE detector: With Helmet=Green live box, Without Helmet=Red alert."""
         now = time.monotonic()
         ckey = (camera_id, "ppe-safety-v1")
-        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.9:
+        if (now - self._last_coco_at.get(ckey, 0.0)) < 0.4:
             return
         self._last_coco_at[ckey] = now
 
