@@ -201,7 +201,7 @@ export class AiModelsService {
       where: {
         deletedAt: null,
         aiStatus: AiProcessingStatus.ACTIVE,
-        organization: { deletedAt: null, status: { not: 'SUSPENDED' } },
+        organization: { deletedAt: null, accountStatus: { not: 'SUSPENDED' } },
         ...(organizationId ? { organizationId } : {}),
       },
       include: {

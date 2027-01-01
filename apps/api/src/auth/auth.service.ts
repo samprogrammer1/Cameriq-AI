@@ -160,9 +160,9 @@ export class AuthService {
   private async assertOrgActive(organizationId: string): Promise<void> {
     const org = await this.prisma.organization.findFirst({
       where: { id: organizationId, deletedAt: null },
-      select: { status: true },
+      select: { accountStatus: true },
     });
-    if (!org || org.status === 'SUSPENDED') {
+    if (!org || org.accountStatus === 'SUSPENDED') {
       throw new UnauthorizedException('Your plan is expired or account is suspended. Please contact support.');
     }
 
