@@ -132,12 +132,29 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     winget install Git.Git -e --accept-source-agreements --accept-package-agreements
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 }
-$pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } elseif (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { $null }
-if (-not $pyCmd) {
-    Write-Host "Installing Python 3.12..."
+function Find-Python312 {
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        $v = & py -3.12 -c "import sys; print(sys.executable)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $v) { return $v.Trim() }
+    }
+    foreach ($cand in @(
+        "C:\Program Files\Python312\python.exe",
+        "$env:LocalAppData\Programs\Python\Python312\python.exe"
+    )) {
+        if (Test-Path $cand) { return $cand }
+    }
+    return $null
+}
+
+$py312 = Find-Python312
+if (-not $py312) {
+    Write-Host "Installing Python 3.12 (required for AI ONNX Runtime)..."
     winget install Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-    $pyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
+    $py312 = Find-Python312
+}
+if (-not $py312) {
+    throw "Python 3.12 could not be found after installation. Please reopen terminal and retry."
 }
 
 # 2. Download MediaMTX if missing
@@ -153,24 +170,33 @@ if (-not (Test-Path $MediaMtxExe)) {
     Write-Host "[OK] MediaMTX installed to $MediaMtxExe" -ForegroundColor Green
 }
 
-# 3. Clone or update C:\Cameriq-AI
+# 3. Clone or update C:\Cameriq-AI (safe even if cameras.txt already exists)
 git config --global --add safe.directory C:/Cameriq-AI 2>$null
 if (-not (Test-Path "$RepoDir\.git")) {
-    Write-Host "Cloning CamerIQ-AI to $RepoDir..."
-    git clone https://github.com/samprogrammer1/Cameriq-AI.git $RepoDir
+    if ((Test-Path $RepoDir) -and (Get-ChildItem $RepoDir -Force | Measure-Object).Count -gt 0) {
+        Write-Host "Initializing CamerIQ-AI repo in existing $RepoDir..."
+        git -C $RepoDir init
+        git -C $RepoDir remote add origin https://github.com/samprogrammer1/Cameriq-AI.git
+        git -C $RepoDir fetch origin
+        git -C $RepoDir reset --hard origin/main
+    } else {
+        Write-Host "Cloning CamerIQ-AI to $RepoDir..."
+        git clone https://github.com/samprogrammer1/Cameriq-AI.git $RepoDir
+    }
 } else {
     Write-Host "Updating CamerIQ-AI..."
     git -C $RepoDir pull
 }
 
-# 4. Python venv & dependencies
+# 4. Python 3.12 venv & dependencies
 $VenvDir = "$RepoDir\services\ai-engine\.venv_win"
 if (Test-Path "$RepoDir\services\ai-engine\.venv\Scripts\uvicorn.exe") {
     $VenvDir = "$RepoDir\services\ai-engine\.venv"
 }
 if (-not (Test-Path "$VenvDir\Scripts\uvicorn.exe")) {
-    Write-Host "Creating Python virtual environment..."
-    & $pyCmd -m venv $VenvDir
+    if (Test-Path $VenvDir) { Remove-Item -Path $VenvDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "Creating Python 3.12 virtual environment..."
+    & $py312 -m venv $VenvDir
 }
 Write-Host "Syncing Python dependencies..."
 & "$VenvDir\Scripts\pip.exe" install -q -r "$RepoDir\services\ai-engine\requirements.txt"
