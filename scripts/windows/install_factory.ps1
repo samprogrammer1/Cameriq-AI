@@ -128,6 +128,7 @@ if (-not (Test-Path $MediaMtxExe)) {
 }
 
 # 3. Clone or update C:\Cameriq-AI
+git config --global --add safe.directory C:/Cameriq-AI 2>$null
 if (-not (Test-Path "$RepoDir\.git")) {
     Write-Host "Cloning CamerIQ-AI to $RepoDir..."
     git clone https://github.com/samprogrammer1/Cameriq-AI.git $RepoDir

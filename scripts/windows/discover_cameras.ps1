@@ -1,0 +1,186 @@
+$ErrorActionPreference = "SilentlyContinue"
+
+Write-Host "=== CamerIQ AI - Camera & NVR Stream Scanner ===" -ForegroundColor Cyan
+Write-Host ""
+
+$ipInput = Read-Host "Enter Camera / NVR IP(s) (comma-separated, e.g. 172.16.3.53, 172.16.3.217)"
+$user = Read-Host "Enter Username (default: admin)"
+if (-not $user) { $user = "admin" }
+$pass = Read-Host "Enter Password"
+
+function Encode-RtspPart([string]$s) {
+    $s = $s.Replace("%", "%25").Replace("@", "%40").Replace("#", "%23").Replace("$", "%24").Replace("&", "%26").Replace(":", "%3A").Replace("/", "%2F")
+    return $s
+}
+
+function Get-Md5Hex([string]$txt) {
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($txt)
+    $hash = $md5.ComputeHash($bytes)
+    return ([BitConverter]::ToString($hash) -replace "-", "").ToLower()
+}
+
+function Send-RtspDescribe([string]$ip, [int]$port, [string]$path, [string]$user, [string]$pass) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $iar = $client.BeginConnect($ip, $port, $null, $null)
+    if (-not $iar.AsyncWaitHandle.WaitOne(1500, $false)) {
+        $client.Close()
+        return @{ status = 0; body = "TIMEOUT" }
+    }
+    $client.EndConnect($iar)
+    $client.ReceiveTimeout = 2000
+    $client.SendTimeout = 2000
+    $stream = $client.GetStream()
+    $uri = "rtsp://${ip}:${port}${path}"
+
+    $req1 = "DESCRIBE $uri RTSP/1.0`r`nCSeq: 1`r`nUser-Agent: CamerIQ-Scanner/1.0`r`nAccept: application/sdp`r`n`r`n"
+    $buf1 = [System.Text.Encoding]::ASCII.GetBytes($req1)
+    $stream.Write($buf1, 0, $buf1.Length)
+
+    Start-Sleep -Milliseconds 180
+    $respBytes = New-Object byte[] 8192
+    $read = 0
+    if ($stream.DataAvailable) { $read = $stream.Read($respBytes, 0, $respBytes.Length) }
+    $resp = [System.Text.Encoding]::ASCII.GetString($respBytes, 0, $read)
+
+    if ($resp -match "RTSP/1\.0 401") {
+        $authHeader = ""
+        if ($resp -match 'Digest\s+([^\r\n]+)') {
+            $d = $Matches[1]
+            $realm = if ($d -match 'realm="([^"]+)"') { $Matches[1] } else { "" }
+            $nonce = if ($d -match 'nonce="([^"]+)"') { $Matches[1] } else { "" }
+            $ha1 = Get-Md5Hex "${user}:${realm}:${pass}"
+            $ha2 = Get-Md5Hex "DESCRIBE:${uri}"
+            $r = Get-Md5Hex "${ha1}:${nonce}:${ha2}"
+            $authHeader = "Authorization: Digest username=`"$user`", realm=`"$realm`", nonce=`"$nonce`", uri=`"$uri`", response=`"$r`"`r`n"
+        } elseif ($resp -match "Basic") {
+            $b64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("${user}:${pass}"))
+            $authHeader = "Authorization: Basic $b64`r`n"
+        }
+        if ($authHeader) {
+            $req2 = "DESCRIBE $uri RTSP/1.0`r`nCSeq: 2`r`n${authHeader}User-Agent: CamerIQ-Scanner/1.0`r`nAccept: application/sdp`r`n`r`n"
+            $buf2 = [System.Text.Encoding]::ASCII.GetBytes($req2)
+            $stream.Write($buf2, 0, $buf2.Length)
+            Start-Sleep -Milliseconds 220
+            $read2 = 0
+            if ($stream.DataAvailable) { $read2 = $stream.Read($respBytes, 0, $respBytes.Length) }
+            $resp = [System.Text.Encoding]::ASCII.GetString($respBytes, 0, $read2)
+        }
+    }
+
+    $client.Close()
+    $code = if ($resp -match "RTSP/1\.0 (\d{3})") { [int]$Matches[1] } else { 0 }
+    return @{ status = $code; body = $resp }
+}
+
+$encUser = Encode-RtspPart $user
+$encPass = Encode-RtspPart $pass
+$ips = $ipInput.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+$found = @()
+$camIndex = 1
+
+foreach ($ip in $ips) {
+    Write-Host "`nChecking $ip ..." -ForegroundColor Yellow
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $conn = $tcp.BeginConnect($ip, 554, $null, $null)
+    if (-not $conn.AsyncWaitHandle.WaitOne(1500, $false)) {
+        Write-Host "  [FAIL] Port 554 not reachable on $ip" -ForegroundColor Red
+        $tcp.Close()
+        continue
+    }
+    $tcp.Close()
+
+    # Probe Hikvision channel 1..16, CP Plus/Dahua channel 1..16, Tapo stream2
+    $hikOk = 0
+    for ($ch = 1; $ch -le 16; $ch++) {
+        $path = "/Streaming/Channels/${ch}02"
+        $res = Send-RtspDescribe $ip 554 $path $user $pass
+        if ($res.status -eq 200) {
+            $hikOk++
+            $codec = if ($res.body -match "H265|HEVC") { "H265 (Switch to H.264!)" } elseif ($res.body -match "H264") { "H264" } else { "Unknown" }
+            $url = "rtsp://${encUser}:${encPass}@${ip}:554${path}"
+            $name = "cam_$camIndex"
+            $camIndex++
+            $found += @{ name = $name; url = $url; codec = $codec }
+            $color = if ($codec -like "H265*") { "Yellow" } else { "Green" }
+            Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor $color
+        } elseif ($res.status -eq 401) {
+            Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path) - Check password or digest/basic auth!" -ForegroundColor Red
+            break
+        } elseif ($ch -eq 2 -and $hikOk -eq 1) {
+            # Single IP camera (only channel 102 exists)
+            break
+        } elseif ($ch -eq 1 -and $res.status -ne 200) {
+            break
+        }
+    }
+
+    if ($hikOk -eq 0) {
+        $cpOk = 0
+        for ($ch = 1; $ch -le 16; $ch++) {
+            $path = "/cam/realmonitor?channel=${ch}&subtype=1"
+            $res = Send-RtspDescribe $ip 554 $path $user $pass
+            if ($res.status -eq 200) {
+                $cpOk++
+                $codec = if ($res.body -match "H265|HEVC") { "H265 (Switch to H.264!)" } elseif ($res.body -match "H264") { "H264" } else { "Unknown" }
+                $url = "rtsp://${encUser}:${encPass}@${ip}:554${path}"
+                $name = "cam_$camIndex"
+                $camIndex++
+                $found += @{ name = $name; url = $url; codec = $codec }
+                $color = if ($codec -like "H265*") { "Yellow" } else { "Green" }
+                Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor $color
+            } elseif ($res.status -eq 401) {
+                Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path)" -ForegroundColor Red
+                break
+            } elseif ($ch -eq 2 -and $cpOk -eq 1) {
+                break
+            } elseif ($ch -eq 1 -and $res.status -ne 200) {
+                break
+            }
+        }
+    }
+
+    if ($hikOk -eq 0 -and $cpOk -eq 0) {
+        $resTapo = Send-RtspDescribe $ip 554 "/stream2" $user $pass
+        if ($resTapo.status -eq 200) {
+            $codec = if ($resTapo.body -match "H265|HEVC") { "H265" } elseif ($resTapo.body -match "H264") { "H264" } else { "Unknown" }
+            $url = "rtsp://${encUser}:${encPass}@${ip}:554/stream2"
+            $name = "cam_$camIndex"
+            $camIndex++
+            $found += @{ name = $name; url = $url; codec = $codec }
+            Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor Green
+        }
+    }
+}
+
+Write-Host ""
+if ($found.Count -eq 0) {
+    Write-Host "No working RTSP streams found." -ForegroundColor Red
+    exit 0
+}
+
+Write-Host "Found $($found.Count) working camera stream(s)!" -ForegroundColor Cyan
+$save = Read-Host "Add these cameras to C:\Cameriq-AI\cameras.txt now? (Y/N)"
+if ($save -eq "Y" -or $save -eq "y") {
+    $camFile = "C:\Cameriq-AI\cameras.txt"
+    New-Item -ItemType Directory -Force -Path "C:\Cameriq-AI" | Out-Null
+    $existing = if (Test-Path $camFile) { Get-Content $camFile -Raw } else { "" }
+    $linesToAdd = ""
+    foreach ($f in $found) {
+        if ($existing -notlike "*$($f.url)*") {
+            $linesToAdd += "`n$($f.name) | $($f.url)"
+        }
+    }
+    if ($linesToAdd) {
+        Add-Content -Path $camFile -Value $linesToAdd -Encoding UTF8
+        Write-Host "[OK] Added to $camFile" -ForegroundColor Green
+    } else {
+        Write-Host "[OK] All discovered URLs already exist in $camFile" -ForegroundColor Green
+    }
+    if (Test-Path "$PSScriptRoot\update_cameras.bat") {
+        $reload = Read-Host "Reload MediaMTX now? (Y/N)"
+        if ($reload -eq "Y" -or $reload -eq "y") {
+            Start-Process "$PSScriptRoot\update_cameras.bat" -Verb RunAs
+        }
+    }
+}
