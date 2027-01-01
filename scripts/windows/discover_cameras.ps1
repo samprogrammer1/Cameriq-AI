@@ -181,18 +181,21 @@ $save = Read-Host "Add these cameras to C:\Cameriq-AI\cameras.txt now? (Y/N)"
 if ($save -eq "Y" -or $save -eq "y") {
     $camFile = "C:\Cameriq-AI\cameras.txt"
     New-Item -ItemType Directory -Force -Path "C:\Cameriq-AI" | Out-Null
-    $existing = if (Test-Path $camFile) { Get-Content $camFile -Raw } else { "" }
-    $linesToAdd = ""
+    $activeExisting = if (Test-Path $camFile) {
+        ((Get-Content $camFile) | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") }) -join "`n"
+    } else { "" }
+    $linesToAdd = @()
     foreach ($f in $found) {
-        if ($existing -notlike "*$($f.url)*") {
-            $linesToAdd += "`n$($f.name) | $($f.url)"
+        if ($activeExisting -notlike "*$($f.url)*") {
+            $linesToAdd += "$($f.name) | $($f.url)"
         }
     }
-    if ($linesToAdd) {
-        Add-Content -Path $camFile -Value $linesToAdd -Encoding UTF8
-        Write-Host "[OK] Added to $camFile" -ForegroundColor Green
+    if ($linesToAdd.Count -gt 0) {
+        $prefix = if ((Test-Path $camFile) -and (Get-Content $camFile -Raw)) { "`r`n" } else { "" }
+        [System.IO.File]::AppendAllText($camFile, $prefix + ($linesToAdd -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
+        Write-Host "[OK] Added $($linesToAdd.Count) camera(s) to $camFile" -ForegroundColor Green
     } else {
-        Write-Host "[OK] All discovered URLs already exist in $camFile" -ForegroundColor Green
+        Write-Host "[OK] All discovered URLs already active in $camFile" -ForegroundColor Green
     }
 
     if (Test-Path "$PSScriptRoot\update_cameras.bat") {
