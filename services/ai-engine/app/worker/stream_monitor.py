@@ -341,7 +341,7 @@ class YoloOnnxCocoDetector:
                             _bbox_iou(pb, cb) >= 0.35
                             or _box_overlap_ratio(pb, cb) >= 0.50
                         )
-                        and (cconf >= pconf * 0.75 or (ccls in (1, 3, 15, 16) and pconf < 0.82))
+                        and (cconf >= pconf * 0.75 or (ccls in (1, 3, 15, 16, 56, 57) and pconf < 0.86))
                         for ccls, cconf, cb in comp_boxes
                     )
                     if not is_competing_fp:
@@ -865,8 +865,8 @@ class _TemporalBoxTracker:
                     "static_since": static_since,
                 }
             )
-            # Suppress completely stationary <0.78 detections (tree trunks, poles) after 8s
-            is_static_fp = (now - static_since) >= 8.0 and det["confidence"] < 0.78
+            # Suppress completely stationary <0.88 detections (chairs, tree trunks, poles) after 8s
+            is_static_fp = (now - static_since) >= 8.0 and det["confidence"] < 0.88
             if not is_static_fp and (hits >= 2 or det["confidence"] >= high_conf_pass):
                 confirmed.append({**det, "bbox": smooth})
 
@@ -1218,6 +1218,20 @@ class _ExtinguisherMonitor:
         return results
 
 
+_LOW_LIGHT_LUT = np.clip(
+    (np.arange(256, dtype=np.float32) / 255.0) ** (1.0 / 1.38) * 255.0, 0, 255
+).astype(np.uint8)
+
+
+def _enhance_low_light_rgb(frame: np.ndarray) -> np.ndarray:
+    """Apply fast LUT gamma lift (1.38) on dark frames (mean < 80) for night person detection."""
+    if frame is None or frame.size == 0 or frame.dtype != np.uint8:
+        return frame
+    if float(frame.mean()) >= 80.0:
+        return frame
+    return _LOW_LIGHT_LUT[frame]
+
+
 class StreamMonitorWorker:
     """
     Polls active cameras, reads continuous RTSP frames via PersistentStreamReader,
@@ -1256,6 +1270,7 @@ class StreamMonitorWorker:
         self._heartbeat_state_changed: bool = False
         self._person_tracker = _TemporalBoxTracker()
         self._prev_fire_bbox: dict[str, dict[str, float]] = {}
+        self._fire_frame_count: dict[str, int] = {}
 
     def _record_camera_heartbeat(self, camera_id: str, online: bool) -> None:
         prev = self._camera_online_state.get(camera_id)
@@ -1508,7 +1523,8 @@ class StreamMonitorWorker:
             p_thresh = float((person_cfg or ppe_cfg or {}).get("confidenceThreshold", 0.45))
             v_thresh = float((vehicle_cfg or {}).get("confidenceThreshold", 0.40))
             coco_thresh = min(p_thresh if need_person else 1.0, v_thresh if need_vehicle else 1.0)
-            raw_coco = await asyncio.to_thread(self._coco.detect_classes, frame, query_classes, coco_thresh)
+            coco_frame = _enhance_low_light_rgb(frame)
+            raw_coco = await asyncio.to_thread(self._coco.detect_classes, coco_frame, query_classes, coco_thresh)
 
             if need_person:
                 filtered_persons = [
@@ -1533,24 +1549,27 @@ class StreamMonitorWorker:
 
         tasks = []
         if fire_cfg or smoke_cfg:
-            active_fire_cfg = fire_cfg or smoke_cfg
-            assert active_fire_cfg is not None
-            tasks.append(
-                self._run_fire_check(
-                    client,
-                    headers,
-                    camera_id,
-                    organization_id,
-                    active_fire_cfg,
-                    frame,
-                    allow_smoke=bool(smoke_cfg),
-                    allow_fire=bool(fire_cfg),
-                    person_boxes=verified_persons,
-                    vehicle_boxes=vehicle_boxes,
-                    exclusion_zones=exclusion_zones,
-                    live_boxes_sink=live_boxes,
+            fire_cnt = self._fire_frame_count.get(camera_id, 0) + 1
+            self._fire_frame_count[camera_id] = fire_cnt
+            if (fire_cnt % 3) == 1:
+                active_fire_cfg = fire_cfg or smoke_cfg
+                assert active_fire_cfg is not None
+                tasks.append(
+                    self._run_fire_check(
+                        client,
+                        headers,
+                        camera_id,
+                        organization_id,
+                        active_fire_cfg,
+                        frame,
+                        allow_smoke=bool(smoke_cfg),
+                        allow_fire=bool(fire_cfg),
+                        person_boxes=verified_persons,
+                        vehicle_boxes=vehicle_boxes,
+                        exclusion_zones=exclusion_zones,
+                        live_boxes_sink=live_boxes,
+                    )
                 )
-            )
 
         if all_zones and configs:
             zone_cfg = next((c for c in configs if c.get("modelSlug") in ("yellow-guard-v1", "intrusion-detector-v1")), configs[0])
@@ -1616,7 +1635,7 @@ class StreamMonitorWorker:
                 )
             )
 
-        if ppe_cfg and self._ppe.available:
+        if ppe_cfg and self._ppe.available and verified_persons:
             tasks.append(
                 self._run_ppe_check(
                     client,
