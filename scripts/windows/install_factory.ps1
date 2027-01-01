@@ -51,6 +51,8 @@ function Write-MediaMtxConfig {
 logLevel: info
 rtsp: yes
 rtspAddress: :8554
+rtpAddress: :8002
+rtcpAddress: :8003
 hls: yes
 hlsAddress: :8888
 hlsVariant: lowLatency
