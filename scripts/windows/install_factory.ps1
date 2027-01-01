@@ -90,7 +90,7 @@ function Write-MediaMtxConfig {
                 if ($name -and $url) {
                     if ($codecFlag -eq "h265" -and $ffmpegBin) {
                         $ffSafe = $ffmpegBin.Replace('\', '/')
-                        $pathsBlock += "  ${name}:`n    runOnDemand: '$ffSafe -rtsp_transport tcp -i `"$url`" -c:v libx264 -preset ultrafast -tune zerolatency -an -f rtsp rtsp://127.0.0.1:8554/`$MTX_PATH'`n    runOnDemandRestart: yes`n"
+                        $pathsBlock += "  ${name}:`n    runOnDemand: '$ffSafe -fflags +discardcorrupt -rtsp_transport tcp -i `"$url`" -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 30 -bf 0 -an -rtsp_transport tcp -f rtsp rtsp://127.0.0.1:8554/`$MTX_PATH'`n    runOnDemandRestart: yes`n"
                     } else {
                         $pathsBlock += "  ${name}:`n    source: ${url}`n    sourceOnDemand: yes`n"
                     }
