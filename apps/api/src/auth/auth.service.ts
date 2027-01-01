@@ -143,6 +143,8 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    await this.assertOrgActive(user.organizationId);
+
     const roles = user.userRoles
       .filter((ur) => !ur.expiresAt || ur.expiresAt > new Date())
       .map((ur) => ur.role.slug);
@@ -153,6 +155,29 @@ export class AuthService {
     });
 
     return this.issueTokens(user.id, user.organizationId, user.organization.name, user.email, user.fullName, roles);
+  }
+
+  private async assertOrgActive(organizationId: string): Promise<void> {
+    const org = await this.prisma.organization.findFirst({
+      where: { id: organizationId, deletedAt: null },
+      select: { status: true },
+    });
+    if (!org || org.status === 'SUSPENDED') {
+      throw new UnauthorizedException('Your plan is expired or account is suspended. Please contact support.');
+    }
+
+    const sub = await this.prisma.subscription.findFirst({
+      where: { organizationId },
+      orderBy: { createdAt: 'desc' },
+      select: { status: true, currentPeriodEnd: true },
+    });
+    if (sub) {
+      const subStatus = (sub.status || '').toLowerCase();
+      const isExpiredDate = sub.currentPeriodEnd && sub.currentPeriodEnd.getTime() < Date.now();
+      if (['expired', 'canceled', 'cancelled', 'suspended'].includes(subStatus) || isExpiredDate) {
+        throw new UnauthorizedException('Your plan is expired. Please renew your subscription.');
+      }
+    }
   }
 
   async refresh(refreshToken: string): Promise<AuthTokensResponse> {
@@ -176,6 +201,8 @@ export class AuthService {
     if (!user || !user.refreshTokenHash || user.status !== 'ACTIVE') {
       throw new UnauthorizedException('Refresh token revoked');
     }
+
+    await this.assertOrgActive(user.organizationId);
 
     const matches = await bcrypt.compare(refreshToken, user.refreshTokenHash);
     if (!matches) {

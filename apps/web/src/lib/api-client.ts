@@ -51,14 +51,23 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   });
 
   if (res.status === 401 && !path.startsWith('/auth/')) {
-    const newToken = await tryRefreshToken();
-    if (newToken) {
-      res = await fetch(`${API_BASE}${path}`, {
-        ...init,
-        headers: buildHeaders(newToken),
-      });
-    } else if (typeof window !== 'undefined') {
-      window.location.href = '/login';
+    const clonedMsg = await res.clone().text().catch(() => '');
+    const isPlanBlocked = /expired|suspended/i.test(clonedMsg);
+    if (isPlanBlocked) {
+      useAuthStore.getState().clearAuth();
+      if (typeof window !== 'undefined') {
+        window.location.href = '/login?reason=expired';
+      }
+    } else {
+      const newToken = await tryRefreshToken();
+      if (newToken) {
+        res = await fetch(`${API_BASE}${path}`, {
+          ...init,
+          headers: buildHeaders(newToken),
+        });
+      } else if (typeof window !== 'undefined') {
+        window.location.href = '/login?reason=expired';
+      }
     }
   }
 

@@ -25,18 +25,43 @@ function Resolve-CamerasFile {
     return $TemplateCamerasFile
 }
 
+function Find-Ffmpeg {
+    $cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $localWinGet = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($localWinGet) { return $localWinGet.FullName }
+    if (Test-Path "C:\ffmpeg\bin\ffmpeg.exe") { return "C:\ffmpeg\bin\ffmpeg.exe" }
+    return $null
+}
+
+function Ensure-FfmpegIfNeeded([string]$CamFile) {
+    if (-not (Test-Path $CamFile)) { return }
+    $needsH265 = Select-String -Path $CamFile -Pattern "\|\s*h265\s*$" -Quiet
+    if (-not $needsH265) { return }
+    if (Find-Ffmpeg) { return }
+    Write-Host "Installing FFmpeg for automatic H.265 -> H.264 browser support..."
+    winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements | Out-Null
+    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+}
+
 function Write-MediaMtxConfig {
     param([string]$CamFile, [string]$OutYml)
+    $ffmpegBin = Find-Ffmpeg
     $pathsBlock = ""
     if (Test-Path $CamFile) {
         Get-Content $CamFile | ForEach-Object {
             $line = $_.Trim()
             if ($line -and -not $line.StartsWith("#") -and $line.Contains("|")) {
-                $parts = $line.Split("|", 2)
+                $parts = $line.Split("|")
                 $name = $parts[0].Trim()
                 $url = $parts[1].Trim()
+                $codecFlag = if ($parts.Length -ge 3) { $parts[2].Trim().ToLower() } else { "" }
                 if ($name -and $url) {
-                    $pathsBlock += "  ${name}:`n    source: ${url}`n    sourceOnDemand: yes`n"
+                    if ($codecFlag -eq "h265" -and $ffmpegBin) {
+                        $pathsBlock += "  ${name}:`n    runOnDemand: `"$ffmpegBin`" -rtsp_transport tcp -i `"$url`" -c:v libx264 -preset ultrafast -tune zerolatency -an -f rtsp rtsp://127.0.0.1:8554/`$MTX_PATH`n    runOnDemandRestart: yes`n"
+                    } else {
+                        $pathsBlock += "  ${name}:`n    source: ${url}`n    sourceOnDemand: yes`n"
+                    }
                 }
             }
         }
@@ -91,8 +116,9 @@ $pathsBlock
 
 if ($OnlyCameras) {
     $CamFile = Resolve-CamerasFile
+    Ensure-FfmpegIfNeeded -CamFile $CamFile
     Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
-    Stop-Process -Name mediamtx -Force -ErrorAction SilentlyContinue
+    Stop-Process -Name mediamtx,ffmpeg -Force -ErrorAction SilentlyContinue
     Start-ScheduledTask -TaskName "CamerIQ-MediaMTX" -ErrorAction SilentlyContinue
     Write-Host "[OK] CamerIQ-MediaMTX restarted with updated cameras!" -ForegroundColor Green
     exit 0
@@ -171,7 +197,8 @@ ORGANIZATION_ID=$OrgId
 [System.IO.File]::WriteAllText($EnvFile, $envContent, [System.Text.UTF8Encoding]::new($false))
 Write-Host "[OK] Saved $EnvFile" -ForegroundColor Green
 
-# 6. Generate mediamtx.yml from untracked C:\Cameriq-AI\cameras.txt
+# 6. Ensure FFmpeg (if any H.265 camera) & generate mediamtx.yml from C:\Cameriq-AI\cameras.txt
+Ensure-FfmpegIfNeeded -CamFile $CamFile
 Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
 
 # 7. Create runner batch script outside git-tracked paths + logs directory
@@ -203,7 +230,7 @@ $ActionAi = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunAiBat
 Register-ScheduledTask -TaskName "CamerIQ-AIEngine" -Action $ActionAi -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 
 # 10. Start services immediately
-Stop-Process -Name mediamtx,uvicorn,python -Force -ErrorAction SilentlyContinue
+Stop-Process -Name mediamtx,ffmpeg,uvicorn,python -Force -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName "CamerIQ-MediaMTX"
 Start-ScheduledTask -TaskName "CamerIQ-AIEngine"
 

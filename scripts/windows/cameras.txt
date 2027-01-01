@@ -1,10 +1,10 @@
 # CamerIQ AI - Factory Camera List
-# (Optional) Client ki Organization ID yahan likhein taaki setup bina pooche auto-save ho:
+# (Optional) Enter your Client Organization ID below to skip the setup prompt:
 # ORGANIZATION_ID=61c35dd7-c545-44ab-85d4-5afeba1ab08e
 #
-# Har line me ek camera likhein: path_name | rtsp_url
-# Note: Password me '#' ho to '%23' likhein (e.g. #sunny5701# -> %23sunny5701%23)
+# One camera per line: path_name | rtsp_url  (optional: | h265 for auto-transcoding)
+# Note: URL-encode special characters in passwords (# -> %23, @ -> %40)
 
 factory_gate | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=1&subtype=1
-# factory_cam_2 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=2&subtype=1
-# factory_cam_3 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=3&subtype=1
+# cam_2 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=2&subtype=1
+# cam_3 | rtsp://admin:%23sunny5701%23@192.168.31.12:554/cam/realmonitor?channel=3&subtype=1

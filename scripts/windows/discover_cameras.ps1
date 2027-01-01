@@ -1,14 +1,14 @@
 $ErrorActionPreference = "SilentlyContinue"
 
-Write-Host "=== CamerIQ AI - Camera & NVR Stream Scanner ===" -ForegroundColor Cyan
+Write-Host "=== CamerIQ AI - Camera and NVR Stream Scanner ===" -ForegroundColor Cyan
 Write-Host ""
 
 $ipInput = Read-Host "Enter Camera / NVR IP(s) (comma-separated, e.g. 172.16.3.53, 172.16.3.217)"
 $user = Read-Host "Enter Username (default: admin)"
 if (-not $user) { $user = "admin" }
-$rawPassInput = Read-Host "Enter Password (enter real password e.g. #sunny5701# or BASANT@6589)"
+$rawPassInput = Read-Host "Enter Password (enter actual password, e.g. #sunny5701# or BASANT@6589)"
 
-# Handle both raw passwords (#sunny5701#) and accidentally pre-encoded ones (%23sunny5701%23)
+# Handle both raw passwords and accidentally pre-encoded ones
 $rawUser = try { [Uri]::UnescapeDataString($user.Trim()) } catch { $user.Trim() }
 $rawPass = try { [Uri]::UnescapeDataString($rawPassInput) } catch { $rawPassInput }
 
@@ -101,50 +101,58 @@ foreach ($ip in $ips) {
     $tcp = New-Object System.Net.Sockets.TcpClient
     $conn = $tcp.BeginConnect($ip, 554, $null, $null)
     if (-not $conn.AsyncWaitHandle.WaitOne(1500, $false)) {
-        Write-Host "  [FAIL] Port 554 not reachable on $ip" -ForegroundColor Red
+        Write-Host "  [FAIL] Port 554 is not reachable on $ip" -ForegroundColor Red
         $tcp.Close()
         continue
     }
     $tcp.Close()
 
-    # Probe Hikvision channel 1..16, CP Plus/Dahua channel 1..16, Tapo stream2
+    # Probe Hikvision 1..64, CP Plus/Dahua 1..64, Tapo stream2
     $hikOk = 0
-    for ($ch = 1; $ch -le 16; $ch++) {
+    $hikMiss = 0
+    for ($ch = 1; $ch -le 64; $ch++) {
         $path = "/Streaming/Channels/${ch}02"
         $res = Send-RtspDescribe $ip 554 $path $user $pass
         if ($res.status -eq 200) {
             $hikOk++
-            $codec = if ($res.body -match "H265|HEVC") { "H265 (Switch to H.264!)" } elseif ($res.body -match "H264") { "H264" } else { "Unknown" }
+            $hikMiss = 0
+            $isH265 = ($res.body -match "H265|HEVC")
+            $codec = if ($isH265) { "H265 (Auto-transcode to H.264 enabled)" } elseif ($res.body -match "H264") { "H264 (Native)" } else { "Unknown" }
             $url = "rtsp://${encUser}:${encPass}@${ip}:554${path}"
             $name = "cam_$camIndex"
             $camIndex++
-            $found += @{ name = $name; url = $url; codec = $codec }
-            $color = if ($codec -like "H265*") { "Yellow" } else { "Green" }
+            $found += @{ name = $name; url = $url; codec = $codec; isH265 = $isH265 }
+            $color = if ($isH265) { "Yellow" } else { "Green" }
             Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor $color
         } elseif ($res.status -eq 401) {
-            Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path) - Check password or digest/basic auth!" -ForegroundColor Red
+            Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path) - Check password or digest/basic auth" -ForegroundColor Red
             break
         } elseif ($ch -eq 1 -and $res.status -ne 200) {
             break
         } elseif ($ch -eq 2 -and $hikOk -eq 1 -and $res.status -eq 400) {
-            # Single IP camera rejects channel 2 with 400 Bad Request
             break
+        } else {
+            $hikMiss++
+            if ($hikMiss -ge 5) { break }
         }
     }
 
     if ($hikOk -eq 0) {
         $cpOk = 0
-        for ($ch = 1; $ch -le 16; $ch++) {
+        $cpMiss = 0
+        for ($ch = 1; $ch -le 64; $ch++) {
             $path = "/cam/realmonitor?channel=${ch}&subtype=1"
             $res = Send-RtspDescribe $ip 554 $path $user $pass
             if ($res.status -eq 200) {
                 $cpOk++
-                $codec = if ($res.body -match "H265|HEVC") { "H265 (Switch to H.264!)" } elseif ($res.body -match "H264") { "H264" } else { "Unknown" }
+                $cpMiss = 0
+                $isH265 = ($res.body -match "H265|HEVC")
+                $codec = if ($isH265) { "H265 (Auto-transcode to H.264 enabled)" } elseif ($res.body -match "H264") { "H264 (Native)" } else { "Unknown" }
                 $url = "rtsp://${encUser}:${encPass}@${ip}:554${path}"
                 $name = "cam_$camIndex"
                 $camIndex++
-                $found += @{ name = $name; url = $url; codec = $codec }
-                $color = if ($codec -like "H265*") { "Yellow" } else { "Green" }
+                $found += @{ name = $name; url = $url; codec = $codec; isH265 = $isH265 }
+                $color = if ($isH265) { "Yellow" } else { "Green" }
                 Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor $color
             } elseif ($res.status -eq 401) {
                 Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path)" -ForegroundColor Red
@@ -153,6 +161,9 @@ foreach ($ip in $ips) {
                 break
             } elseif ($ch -eq 2 -and $cpOk -eq 1 -and $res.status -eq 400) {
                 break
+            } else {
+                $cpMiss++
+                if ($cpMiss -ge 5) { break }
             }
         }
     }
@@ -160,12 +171,14 @@ foreach ($ip in $ips) {
     if ($hikOk -eq 0 -and $cpOk -eq 0) {
         $resTapo = Send-RtspDescribe $ip 554 "/stream2" $user $pass
         if ($resTapo.status -eq 200) {
-            $codec = if ($resTapo.body -match "H265|HEVC") { "H265" } elseif ($resTapo.body -match "H264") { "H264" } else { "Unknown" }
+            $isH265 = ($resTapo.body -match "H265|HEVC")
+            $codec = if ($isH265) { "H265 (Auto-transcode to H.264 enabled)" } elseif ($resTapo.body -match "H264") { "H264 (Native)" } else { "Unknown" }
             $url = "rtsp://${encUser}:${encPass}@${ip}:554/stream2"
             $name = "cam_$camIndex"
             $camIndex++
-            $found += @{ name = $name; url = $url; codec = $codec }
-            Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor Green
+            $found += @{ name = $name; url = $url; codec = $codec; isH265 = $isH265 }
+            $color = if ($isH265) { "Yellow" } else { "Green" }
+            Write-Host "  [OK] $name | $url | Codec: $codec" -ForegroundColor $color
         }
     }
 }
@@ -176,27 +189,74 @@ if ($found.Count -eq 0) {
     exit 0
 }
 
-Write-Host "Found $($found.Count) working camera stream(s)!" -ForegroundColor Cyan
-$save = Read-Host "Add these cameras to C:\Cameriq-AI\cameras.txt now? (Y/N)"
+Write-Host "Found $($found.Count) working camera stream(s)." -ForegroundColor Cyan
+$save = Read-Host "Save cameras to C:\Cameriq-AI\cameras.txt? (Y/N)"
 if ($save -eq "Y" -or $save -eq "y") {
     $camFile = "C:\Cameriq-AI\cameras.txt"
     New-Item -ItemType Directory -Force -Path "C:\Cameriq-AI" | Out-Null
-    $activeExisting = if (Test-Path $camFile) {
-        ((Get-Content $camFile) | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") }) -join "`n"
-    } else { "" }
-    $linesToAdd = @()
-    foreach ($f in $found) {
-        if ($activeExisting -notlike "*$($f.url)*") {
-            $linesToAdd += "$($f.name) | $($f.url)"
+
+    $rawLines = if (Test-Path $camFile) { @(Get-Content $camFile) } else { @() }
+
+    # Organization ID prompt (updates in-place without duplicates)
+    $currentOrg = ""
+    foreach ($ln in $rawLines) {
+        if ($ln -match "^\s*ORGANIZATION_ID\s*=\s*(.+)$") {
+            $currentOrg = $Matches[1].Trim().Trim('"').Trim("'")
+            break
         }
     }
-    if ($linesToAdd.Count -gt 0) {
-        $prefix = if ((Test-Path $camFile) -and (Get-Content $camFile -Raw)) { "`r`n" } else { "" }
-        [System.IO.File]::AppendAllText($camFile, $prefix + ($linesToAdd -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
-        Write-Host "[OK] Added $($linesToAdd.Count) camera(s) to $camFile" -ForegroundColor Green
+    if ($currentOrg) {
+        $newOrg = Read-Host "Current ORGANIZATION_ID: $currentOrg (Press Enter to keep, or paste new ID)"
     } else {
-        Write-Host "[OK] All discovered URLs already active in $camFile" -ForegroundColor Green
+        $newOrg = Read-Host "Enter Client ORGANIZATION_ID (or press Enter to skip)"
     }
+    $finalOrg = if ($newOrg.Trim()) { $newOrg.Trim() } else { $currentOrg }
+
+    # Remove any old ORGANIZATION_ID lines so there is never a duplicate
+    $bodyLines = @($rawLines | Where-Object { $_ -notmatch "^\s*ORGANIZATION_ID\s*=" })
+
+    $usedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $usedUrls = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ln in $bodyLines) {
+        $t = $ln.Trim()
+        if ($t -and -not $t.StartsWith("#") -and $t.Contains("|")) {
+            $parts = $t.Split("|")
+            $n = $parts[0].Trim()
+            $u = $parts[1].Trim()
+            if ($n) { [void]$usedNames.Add($n) }
+            if ($u) { [void]$usedUrls.Add($u) }
+        }
+    }
+
+    $addedCount = 0
+    $newCamLines = @()
+    foreach ($f in $found) {
+        if ($usedUrls.Contains($f.url)) {
+            continue
+        }
+        $candName = $f.name
+        $seq = 1
+        while ($usedNames.Contains($candName)) {
+            $candName = "cam_$seq"
+            $seq++
+        }
+        [void]$usedNames.Add($candName)
+        [void]$usedUrls.Add($f.url)
+        $lineOut = if ($f.isH265) { "$candName | $($f.url) | h265" } else { "$candName | $($f.url)" }
+        $newCamLines += $lineOut
+        $addedCount++
+    }
+
+    $outLines = @()
+    if ($finalOrg) {
+        $outLines += "ORGANIZATION_ID=$finalOrg"
+        $outLines += ""
+    }
+    $outLines += @($bodyLines | Where-Object { $_.Trim() -ne "" })
+    $outLines += $newCamLines
+
+    [System.IO.File]::WriteAllText($camFile, ($outLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[OK] Saved to $camFile ($addedCount new camera(s) added, duplicates skipped)." -ForegroundColor Green
 
     if (Test-Path "$PSScriptRoot\update_cameras.bat") {
         $reload = Read-Host "Reload MediaMTX now? (Y/N)"
