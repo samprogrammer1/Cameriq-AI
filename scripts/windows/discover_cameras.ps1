@@ -36,15 +36,30 @@ function Send-RtspDescribe([string]$ip, [int]$port, [string]$path, [string]$user
     $stream = $client.GetStream()
     $uri = "rtsp://${ip}:${port}${path}"
 
+    function Read-RtspResponse($s, [int]$maxWaitMs = 1200) {
+        $buf = New-Object byte[] 8192
+        $sb = New-Object System.Text.StringBuilder
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt $maxWaitMs) {
+            if ($s.DataAvailable) {
+                $n = $s.Read($buf, 0, $buf.Length)
+                if ($n -gt 0) {
+                    [void]$sb.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $n))
+                    $cur = $sb.ToString()
+                    if ($cur -match "RTSP/1\.0 401" -and $cur -match "`r`n`r`n") { break }
+                    if ($cur -match "RTSP/1\.0 (4\d\d|5\d\d)" -and $cur -match "`r`n`r`n") { break }
+                    if ($cur -match "m=video") { break }
+                }
+            }
+            Start-Sleep -Milliseconds 30
+        }
+        return $sb.ToString()
+    }
+
     $req1 = "DESCRIBE $uri RTSP/1.0`r`nCSeq: 1`r`nUser-Agent: CamerIQ-Scanner/1.0`r`nAccept: application/sdp`r`n`r`n"
     $buf1 = [System.Text.Encoding]::ASCII.GetBytes($req1)
     $stream.Write($buf1, 0, $buf1.Length)
-
-    Start-Sleep -Milliseconds 180
-    $respBytes = New-Object byte[] 8192
-    $read = 0
-    if ($stream.DataAvailable) { $read = $stream.Read($respBytes, 0, $respBytes.Length) }
-    $resp = [System.Text.Encoding]::ASCII.GetString($respBytes, 0, $read)
+    $resp = Read-RtspResponse $stream 1200
 
     if ($resp -match "RTSP/1\.0 401") {
         $authHeader = ""
@@ -64,10 +79,7 @@ function Send-RtspDescribe([string]$ip, [int]$port, [string]$path, [string]$user
             $req2 = "DESCRIBE $uri RTSP/1.0`r`nCSeq: 2`r`n${authHeader}User-Agent: CamerIQ-Scanner/1.0`r`nAccept: application/sdp`r`n`r`n"
             $buf2 = [System.Text.Encoding]::ASCII.GetBytes($req2)
             $stream.Write($buf2, 0, $buf2.Length)
-            Start-Sleep -Milliseconds 220
-            $read2 = 0
-            if ($stream.DataAvailable) { $read2 = $stream.Read($respBytes, 0, $respBytes.Length) }
-            $resp = [System.Text.Encoding]::ASCII.GetString($respBytes, 0, $read2)
+            $resp = Read-RtspResponse $stream 1500
         }
     }
 
@@ -112,10 +124,10 @@ foreach ($ip in $ips) {
         } elseif ($res.status -eq 401) {
             Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path) - Check password or digest/basic auth!" -ForegroundColor Red
             break
-        } elseif ($ch -eq 2 -and $hikOk -eq 1) {
-            # Single IP camera (only channel 102 exists)
-            break
         } elseif ($ch -eq 1 -and $res.status -ne 200) {
+            break
+        } elseif ($ch -eq 2 -and $hikOk -eq 1 -and $res.status -eq 400) {
+            # Single IP camera rejects channel 2 with 400 Bad Request
             break
         }
     }
@@ -137,9 +149,9 @@ foreach ($ip in $ips) {
             } elseif ($res.status -eq 401) {
                 Write-Host "  [AUTH ERROR] 401 Unauthorized on $ip ($path)" -ForegroundColor Red
                 break
-            } elseif ($ch -eq 2 -and $cpOk -eq 1) {
-                break
             } elseif ($ch -eq 1 -and $res.status -ne 200) {
+                break
+            } elseif ($ch -eq 2 -and $cpOk -eq 1 -and $res.status -eq 400) {
                 break
             }
         }
