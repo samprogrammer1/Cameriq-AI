@@ -1348,7 +1348,7 @@ class StreamMonitorWorker:
         # Static parked headlight/ground-glow at night has near-zero box jitter (<3.5% area change)
         prev_fb = self._prev_fire_bbox.get(camera_id)
         self._prev_fire_bbox[camera_id] = bbox
-        if used_yolo and label == "fire" and confidence < 0.95 and float(frame.mean()) < 90.0 and prev_fb is not None:
+        if used_yolo and label == "fire" and confidence < 0.90 and float(frame.mean()) < 90.0 and prev_fb is not None:
             prev_area = max(1e-6, (prev_fb["x2"] - prev_fb["x1"]) * (prev_fb["y2"] - prev_fb["y1"]))
             area_jitter = abs(area_ratio - prev_area) / prev_area
             if _bbox_iou(bbox, prev_fb) >= 0.92 and area_jitter < 0.035:
