@@ -26,11 +26,22 @@ function Resolve-CamerasFile {
 }
 
 function Find-Ffmpeg {
+    $localMtxFfmpeg = "$MediaMtxDir\ffmpeg.exe"
+    if (Test-Path $localMtxFfmpeg) { return $localMtxFfmpeg }
+    $src = $null
     $cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $localWinGet = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($localWinGet) { return $localWinGet.FullName }
-    if (Test-Path "C:\ffmpeg\bin\ffmpeg.exe") { return "C:\ffmpeg\bin\ffmpeg.exe" }
+    if ($cmd) { $src = $cmd.Source }
+    if (-not $src) {
+        $localWinGet = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($localWinGet) { $src = $localWinGet.FullName }
+    }
+    if (-not $src -and (Test-Path "C:\ffmpeg\bin\ffmpeg.exe")) { $src = "C:\ffmpeg\bin\ffmpeg.exe" }
+    if ($src -and (Test-Path $src)) {
+        New-Item -ItemType Directory -Force -Path $MediaMtxDir | Out-Null
+        Copy-Item $src $localMtxFfmpeg -Force -ErrorAction SilentlyContinue
+        if (Test-Path $localMtxFfmpeg) { return $localMtxFfmpeg }
+        return $src
+    }
     return $null
 }
 
@@ -42,6 +53,26 @@ function Ensure-FfmpegIfNeeded([string]$CamFile) {
     Write-Host "Installing FFmpeg for automatic H.265 -> H.264 browser support..."
     winget install Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements | Out-Null
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+    [void](Find-Ffmpeg)
+}
+
+function Start-ServiceGuaranteed {
+    param([string]$TaskName, [string]$ProcName, [string]$ExePath, [string]$Args, [string]$WorkDir)
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+    $running = Get-Process -Name $ProcName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $running) {
+        Start-Process -FilePath $ExePath -ArgumentList $Args -WorkingDirectory $WorkDir -WindowStyle Minimized
+        Start-Sleep -Seconds 2
+        $running = Get-Process -Name $ProcName -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if ($running) {
+        Write-Host "[OK] $TaskName is RUNNING (PID $($running.Id))" -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] $TaskName did not stay running. Check $WorkDir" -ForegroundColor Red
+    }
 }
 
 function Write-MediaMtxConfig {
@@ -119,8 +150,8 @@ if ($OnlyCameras) {
     Ensure-FfmpegIfNeeded -CamFile $CamFile
     Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
     Stop-Process -Name mediamtx,ffmpeg -Force -ErrorAction SilentlyContinue
-    Start-ScheduledTask -TaskName "CamerIQ-MediaMTX" -ErrorAction SilentlyContinue
-    Write-Host "[OK] CamerIQ-MediaMTX restarted with updated cameras!" -ForegroundColor Green
+    Start-Sleep -Seconds 1
+    Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -Args $MediaMtxYml -WorkDir $MediaMtxDir
     exit 0
 }
 
@@ -255,10 +286,11 @@ Register-ScheduledTask -TaskName "CamerIQ-MediaMTX" -Action $ActionMtx -Trigger 
 $ActionAi = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$RunAiBat`"" -WorkingDirectory $RepoDir
 Register-ScheduledTask -TaskName "CamerIQ-AIEngine" -Action $ActionAi -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 
-# 10. Start services immediately
+# 10. Start services immediately and verify both are running
 Stop-Process -Name mediamtx,ffmpeg,uvicorn,python -Force -ErrorAction SilentlyContinue
-Start-ScheduledTask -TaskName "CamerIQ-MediaMTX"
-Start-ScheduledTask -TaskName "CamerIQ-AIEngine"
+Start-Sleep -Seconds 1
+Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -Args $MediaMtxYml -WorkDir $MediaMtxDir
+Start-ServiceGuaranteed -TaskName "CamerIQ-AIEngine" -ProcName "uvicorn" -ExePath "cmd.exe" -Args "/c `"$RunAiBat`"" -WorkDir $RepoDir
 
 Write-Host ""
 Write-Host "=== SETUP COMPLETE! ===" -ForegroundColor Green
