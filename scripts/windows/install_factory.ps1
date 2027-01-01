@@ -57,14 +57,14 @@ function Ensure-FfmpegIfNeeded([string]$CamFile) {
 }
 
 function Start-ServiceGuaranteed {
-    param([string]$TaskName, [string]$ProcName, [string]$ExePath, [string]$Args, [string]$WorkDir)
+    param([string]$TaskName, [string]$ProcName, [string]$ExePath, [string]$ProcArgs, [string]$WorkDir)
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
     }
     $running = Get-Process -Name $ProcName -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $running) {
-        Start-Process -FilePath $ExePath -ArgumentList $Args -WorkingDirectory $WorkDir -WindowStyle Minimized
+        Start-Process -FilePath $ExePath -ArgumentList $ProcArgs -WorkingDirectory $WorkDir -WindowStyle Minimized
         Start-Sleep -Seconds 2
         $running = Get-Process -Name $ProcName -ErrorAction SilentlyContinue | Select-Object -First 1
     }
@@ -151,7 +151,7 @@ if ($OnlyCameras) {
     Write-MediaMtxConfig -CamFile $CamFile -OutYml $MediaMtxYml
     Stop-Process -Name mediamtx,ffmpeg -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
-    Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -Args $MediaMtxYml -WorkDir $MediaMtxDir
+    Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -ProcArgs $MediaMtxYml -WorkDir $MediaMtxDir
     exit 0
 }
 
@@ -229,8 +229,12 @@ if (-not (Test-Path "$VenvDir\Scripts\uvicorn.exe")) {
     Write-Host "Creating Python 3.12 virtual environment..."
     & $py312 -m venv $VenvDir
 }
+$VenvPy = "$VenvDir\Scripts\python.exe"
+if (-not (Test-Path "$VenvDir\Scripts\pip.exe")) {
+    & $VenvPy -m ensurepip --upgrade 2>$null
+}
 Write-Host "Syncing Python dependencies..."
-& "$VenvDir\Scripts\pip.exe" install -q -r "$RepoDir\services\ai-engine\requirements.txt"
+& $VenvPy -m pip install -q -r "$RepoDir\services\ai-engine\requirements.txt"
 
 # 5. Resolve cameras.txt & configure .env
 $CamFile = Resolve-CamerasFile
@@ -289,8 +293,8 @@ Register-ScheduledTask -TaskName "CamerIQ-AIEngine" -Action $ActionAi -Trigger $
 # 10. Start services immediately and verify both are running
 Stop-Process -Name mediamtx,ffmpeg,uvicorn,python -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
-Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -Args $MediaMtxYml -WorkDir $MediaMtxDir
-Start-ServiceGuaranteed -TaskName "CamerIQ-AIEngine" -ProcName "uvicorn" -ExePath "cmd.exe" -Args "/c `"$RunAiBat`"" -WorkDir $RepoDir
+Start-ServiceGuaranteed -TaskName "CamerIQ-MediaMTX" -ProcName "mediamtx" -ExePath $MediaMtxExe -ProcArgs $MediaMtxYml -WorkDir $MediaMtxDir
+Start-ServiceGuaranteed -TaskName "CamerIQ-AIEngine" -ProcName "uvicorn" -ExePath "cmd.exe" -ProcArgs "/c `"$RunAiBat`"" -WorkDir $RepoDir
 
 Write-Host ""
 Write-Host "=== SETUP COMPLETE! ===" -ForegroundColor Green
