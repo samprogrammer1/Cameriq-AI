@@ -16,7 +16,7 @@ if /I not "%CONFIRM%"=="Y" (
     exit /b 0
 )
 
-set /p "UNINSTALL_PY=Also uninstall Python 3.12? (Y/N): "
+set /p "UNINSTALL_PY=Also uninstall Python 3.12 and FFmpeg? (Y/N): "
 
 echo Stopping Scheduled Tasks...
 schtasks /end /tn "CamerIQ-AIEngine" >nul 2>&1
@@ -25,15 +25,16 @@ schtasks /delete /tn "CamerIQ-AIEngine" /f >nul 2>&1
 schtasks /delete /tn "CamerIQ-MediaMTX" /f >nul 2>&1
 
 echo Stopping running processes...
-taskkill /F /IM mediamtx.exe /IM uvicorn.exe /IM python.exe >nul 2>&1
+taskkill /F /IM mediamtx.exe /IM ffmpeg.exe /IM uvicorn.exe /IM python.exe >nul 2>&1
 
 echo Removing Firewall rule...
 netsh advfirewall firewall delete rule name="CamerIQ AI Edge" >nul 2>&1
 
 if /I "%UNINSTALL_PY%"=="Y" (
-    echo Uninstalling Python 3.12...
+    echo Uninstalling Python 3.12 and FFmpeg...
     winget uninstall Python.Python.3.12 --silent --accept-source-agreements >nul 2>&1
     winget uninstall Python.Launcher --silent --accept-source-agreements >nul 2>&1
+    winget uninstall Gyan.FFmpeg --silent --accept-source-agreements >nul 2>&1
 )
 
 echo Deleting C:\Cameriq-AI and C:\mediamtx...
