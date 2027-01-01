@@ -6,11 +6,14 @@ Write-Host ""
 $ipInput = Read-Host "Enter Camera / NVR IP(s) (comma-separated, e.g. 172.16.3.53, 172.16.3.217)"
 $user = Read-Host "Enter Username (default: admin)"
 if (-not $user) { $user = "admin" }
-$pass = Read-Host "Enter Password"
+$rawPassInput = Read-Host "Enter Password (enter real password e.g. #sunny5701# or BASANT@6589)"
+
+# Handle both raw passwords (#sunny5701#) and accidentally pre-encoded ones (%23sunny5701%23)
+$rawUser = try { [Uri]::UnescapeDataString($user.Trim()) } catch { $user.Trim() }
+$rawPass = try { [Uri]::UnescapeDataString($rawPassInput) } catch { $rawPassInput }
 
 function Encode-RtspPart([string]$s) {
-    $s = $s.Replace("%", "%25").Replace("@", "%40").Replace("#", "%23").Replace("$", "%24").Replace("&", "%26").Replace(":", "%3A").Replace("/", "%2F")
-    return $s
+    return [Uri]::EscapeDataString($s)
 }
 
 function Get-Md5Hex([string]$txt) {
@@ -73,8 +76,10 @@ function Send-RtspDescribe([string]$ip, [int]$port, [string]$path, [string]$user
     return @{ status = $code; body = $resp }
 }
 
-$encUser = Encode-RtspPart $user
-$encPass = Encode-RtspPart $pass
+$encUser = Encode-RtspPart $rawUser
+$encPass = Encode-RtspPart $rawPass
+$user = $rawUser
+$pass = $rawPass
 $ips = $ipInput.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 $found = @()
 $camIndex = 1
@@ -177,6 +182,7 @@ if ($save -eq "Y" -or $save -eq "y") {
     } else {
         Write-Host "[OK] All discovered URLs already exist in $camFile" -ForegroundColor Green
     }
+
     if (Test-Path "$PSScriptRoot\update_cameras.bat") {
         $reload = Read-Host "Reload MediaMTX now? (Y/N)"
         if ($reload -eq "Y" -or $reload -eq "y") {
