@@ -131,15 +131,16 @@ class YoloOnnxFireDetector:
     def available(self) -> bool:
         return self.session is not None and self.input_name is not None
 
-    def detect(
+    def detect_all(
         self,
         frame_rgb: np.ndarray,
         confidence_threshold: float,
         allow_smoke: bool = False,
         allow_fire: bool = True,
-    ) -> tuple[bool, float, dict[str, float] | None, str]:
+        max_boxes: int = 5,
+    ) -> list[tuple[float, dict[str, float], str]]:
         if not self.available or frame_rgb.size == 0 or (not allow_fire and not allow_smoke):
-            return False, 0.0, None, "fire"
+            return []
 
         letterboxed, pad_x, pad_y, nw, nh = _letterbox_rgb(frame_rgb, self.input_w, self.input_h)
         blob = (letterboxed.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
@@ -149,7 +150,7 @@ class YoloOnnxFireDetector:
             preds = preds.T  # (N, 4 + num_classes)
 
         if preds.ndim != 2 or preds.shape[1] < 5:
-            return False, 0.0, None, "fire"
+            return []
 
         boxes_xywh = preds[:, :4]
         class_scores = preds[:, 4:]
@@ -165,35 +166,60 @@ class YoloOnnxFireDetector:
 
         best_classes = scores.argmax(axis=1)
         best_scores = scores.max(axis=1)
-        thresh = max(0.48 if allow_smoke and not allow_fire else 0.62, confidence_threshold)
+        thresh = max(0.48 if allow_smoke and not allow_fire else 0.55, confidence_threshold)
 
-        mask = best_scores >= thresh
-        if not np.any(mask):
+        cand_indices = np.where(best_scores >= thresh)[0]
+        if len(cand_indices) == 0:
+            return []
+
+        order = cand_indices[np.argsort(-best_scores[cand_indices])]
+        kept: list[tuple[float, dict[str, float], str]] = []
+        for idx in order[:80]:
+            conf = float(best_scores[idx])
+            cls_id = int(best_classes[idx])
+            label = self.class_names.get(cls_id, "fire").lower()
+            if label not in ("fire", "smoke"):
+                continue
+            if label == "smoke" and conf < max(0.48, confidence_threshold):
+                continue
+            if label == "fire" and conf < max(0.55, confidence_threshold):
+                continue
+
+            cx, cy, bw, bh = boxes_xywh[idx]
+            x1 = max(0.0, min(1.0, float(((cx - bw / 2.0) - pad_x) / nw)))
+            y1 = max(0.0, min(1.0, float(((cy - bh / 2.0) - pad_y) / nh)))
+            x2 = max(0.0, min(1.0, float(((cx + bw / 2.0) - pad_x) / nw)))
+            y2 = max(0.0, min(1.0, float(((cy + bh / 2.0) - pad_y) / nh)))
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            bbox = {
+                "x1": round(x1, 4),
+                "y1": round(y1, 4),
+                "x2": round(x2, 4),
+                "y2": round(y2, 4),
+            }
+            if any(_bbox_iou(bbox, kb) >= 0.40 for _, kb, _ in kept):
+                continue
+            kept.append((round(min(0.99, conf), 3), bbox, label))
+            if len(kept) >= max_boxes:
+                break
+        return kept
+
+    def detect(
+        self,
+        frame_rgb: np.ndarray,
+        confidence_threshold: float,
+        allow_smoke: bool = False,
+        allow_fire: bool = True,
+    ) -> tuple[bool, float, dict[str, float] | None, str]:
+        hits = self.detect_all(
+            frame_rgb, confidence_threshold, allow_smoke=allow_smoke, allow_fire=allow_fire, max_boxes=1
+        )
+        if not hits:
             return False, 0.0, None, "fire"
-
-        idx = int(np.argmax(best_scores))
-        conf = float(best_scores[idx])
-        cls_id = int(best_classes[idx])
-        label = self.class_names.get(cls_id, "fire").lower()
-        if label not in ("fire", "smoke"):
-            return False, 0.0, None, "fire"
-        if label == "smoke" and conf < max(0.48, confidence_threshold):
-            return False, 0.0, None, "fire"
-
-        cx, cy, bw, bh = boxes_xywh[idx]
-        x1 = max(0.0, min(1.0, float(((cx - bw / 2.0) - pad_x) / nw)))
-        y1 = max(0.0, min(1.0, float(((cy - bh / 2.0) - pad_y) / nh)))
-        x2 = max(0.0, min(1.0, float(((cx + bw / 2.0) - pad_x) / nw)))
-        y2 = max(0.0, min(1.0, float(((cy + bh / 2.0) - pad_y) / nh)))
-        if x2 <= x1 or y2 <= y1:
-            return False, 0.0, None, label
-
-        return True, round(min(0.99, conf), 3), {
-            "x1": round(x1, 4),
-            "y1": round(y1, 4),
-            "x2": round(x2, 4),
-            "y2": round(y2, 4),
-        }, label
+        conf, bbox, label = hits[0]
+        return True, conf, bbox, label
 
 
 class YoloOnnxCocoDetector:
@@ -415,30 +441,96 @@ def has_luminous_fire_core(
     g = roi[:, :, 1].astype(np.int16)
     b = roi[:, :, 2].astype(np.int16)
 
-    # White-hot flame cores still carry warm R-B bias; pure sunlit concrete/sky (b > 215, r-b < 30) is excluded
-    core_mask = ((r > 240) & (g > 160) & (b < 110) & (r > g + 15) & (r - b > 100)) | (
-        (r > 248) & (g > 215) & (b > 140) & (b <= 215) & (r - b >= 30)
+    # IR / B&W night-vision mode: R, G, B are nearly identical; verify bright non-uniform flame core
+    is_ir = float(np.abs(r - g).mean()) < 8.0 and float(np.abs(g - b).mean()) < 8.0
+    if is_ir:
+        ir_core = int(np.count_nonzero(r > 228))
+        ir_flat = float(np.count_nonzero(r > 210)) / float(max(1, roi.shape[0] * roi.shape[1]))
+        return ir_core >= 4 and float(np.percentile(r, 98)) >= 235.0 and ir_flat <= 0.70
+
+    # White-hot / orange-yellow flame cores; compressed/AGC CCTV flames retain R>212, G>140, R>=G+15, R-B>=30
+    core_mask = ((r > 212) & (g > 140) & (b <= 210) & (r >= g + 15) & (r - b >= 30)) | (
+        (r > 240) & (g > 205) & (b > 130) & (b <= 220) & (r - b >= 22)
     )
-    halo_mask = (r > 195) & (g >= 45) & (g <= 160) & (b < 85) & (r > g + 40)
+    halo_mask = (r > 165) & (g >= 35) & (g <= 175) & (b < 145) & (r > g + 22)
     green_mask = (g > r + 8) & (g > b + 8)
 
     core_pixels = int(np.count_nonzero(core_mask))
     halo_pixels = int(np.count_nonzero(halo_mask))
     green_pixels = int(np.count_nonzero(green_mask))
-    glare_pixels = int(np.count_nonzero((b > 175) & ((r - b) < 35)))
+    glare_pixels = int(np.count_nonzero((b > 185) & ((r - b) < 28)))
     roi_area = float(max(1, roi.shape[0] * roi.shape[1]))
     core_ratio = float(core_pixels) / roi_area
     halo_ratio = float(halo_pixels) / roi_area
     green_ratio = float(green_pixels) / roi_area
     glare_ratio = float(glare_pixels) / roi_area
 
-    if green_ratio > 0.35 or glare_ratio > 0.25:
+    if green_ratio > 0.52 or glare_ratio > 0.45:
         return False
 
-    if float(np.percentile(r, 98)) < 245.0:
+    if float(np.percentile(r, 98)) < 212.0:
         return False
 
-    return core_pixels >= 12 and halo_pixels >= 10 and core_ratio >= 0.020 and halo_ratio >= 0.015
+    return core_pixels >= 4 and halo_pixels >= 4 and core_ratio >= 0.008 and halo_ratio >= 0.008
+
+
+def _detect_fire_in_hotspot_crops(
+    frame_rgb: np.ndarray,
+    yolo: YoloOnnxFireDetector,
+    confidence_threshold: float,
+    allow_smoke: bool = False,
+    allow_fire: bool = True,
+) -> tuple[bool, float, dict[str, float] | None, str]:
+    """
+    Zoom-in ROI pass for distant/small hall fires: scans 4x-downsampled frame in <1ms
+    for warm luminous hotspots, crops padded patches around up to 2 spots, and runs YOLO.
+    """
+    if frame_rgb.size == 0 or not getattr(yolo, "available", False):
+        return False, 0.0, None, "fire"
+
+    h, w = frame_rgb.shape[:2]
+    if h < 120 or w < 120:
+        return False, 0.0, None, "fire"
+
+    small = frame_rgb[::4, ::4]
+    sr = small[:, :, 0].astype(np.int16)
+    sg = small[:, :, 1].astype(np.int16)
+    sb = small[:, :, 2].astype(np.int16)
+    hot = (sr > 215) & (sg > 110) & (sr - sb > 65)
+    ys, xs = np.where(hot)
+    if len(xs) < 2 or len(xs) > (small.shape[0] * small.shape[1] * 0.20):
+        return False, 0.0, None, "fire"
+
+    crop_size = max(240, min(max(h, w), int(min(h, w) * 0.42)))
+    best: tuple[bool, float, dict[str, float] | None, str] = (False, 0.0, None, "fire")
+    centers: list[tuple[int, int]] = [(int(xs[0] * 4), int(ys[0] * 4))]
+    if len(xs) > 4:
+        far_idx = int(np.argmax((xs - xs[0]) ** 2 + (ys - ys[0]) ** 2))
+        fx, fy = int(xs[far_idx] * 4), int(ys[far_idx] * 4)
+        if abs(fx - centers[0][0]) > crop_size * 0.5 or abs(fy - centers[0][1]) > crop_size * 0.5:
+            centers.append((fx, fy))
+
+    for cx, cy in centers:
+        half = crop_size // 2
+        x1 = max(0, min(w - crop_size, cx - half))
+        y1 = max(0, min(h - crop_size, cy - half))
+        x2 = min(w, x1 + crop_size)
+        y2 = min(h, y1 + crop_size)
+        crop = frame_rgb[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        det, conf, cbox, lbl = yolo.detect(crop, confidence_threshold, allow_smoke=allow_smoke, allow_fire=allow_fire)
+        if det and cbox is not None and conf > best[1]:
+            cw = float(max(1, x2 - x1))
+            ch = float(max(1, y2 - y1))
+            mapped = {
+                "x1": round(max(0.0, min(1.0, (x1 + cbox["x1"] * cw) / w)), 4),
+                "y1": round(max(0.0, min(1.0, (y1 + cbox["y1"] * ch) / h)), 4),
+                "x2": round(max(0.0, min(1.0, (x1 + cbox["x2"] * cw) / w)), 4),
+                "y2": round(max(0.0, min(1.0, (y1 + cbox["y2"] * ch) / h)), 4),
+            }
+            best = (True, conf, mapped, lbl)
+    return best
 
 
 def is_flickering_flame(
@@ -1242,7 +1334,7 @@ class StreamMonitorWorker:
     def __init__(
         self,
         alert_interval_sec: float = 60.0,
-        required_hits: int = 3,
+        required_hits: int = 2,
         on_live_boxes=None,
     ) -> None:
         self.alert_interval_sec = alert_interval_sec
@@ -1271,6 +1363,7 @@ class StreamMonitorWorker:
         self._person_tracker = _TemporalBoxTracker()
         self._prev_fire_bbox: dict[str, dict[str, float]] = {}
         self._fire_frame_count: dict[str, int] = {}
+        self._last_fire_alert_meta: dict[str, tuple[float, int]] = {}
 
     def _record_camera_heartbeat(self, camera_id: str, online: bool) -> None:
         prev = self._camera_online_state.get(camera_id)
@@ -1323,6 +1416,10 @@ class StreamMonitorWorker:
             detected, confidence, bbox, label = self._yolo.detect(
                 frame, confidence_threshold, allow_smoke=allow_smoke, allow_fire=allow_fire
             )
+            if not detected:
+                detected, confidence, bbox, label = _detect_fire_in_hotspot_crops(
+                    frame, self._yolo, confidence_threshold, allow_smoke=allow_smoke, allow_fire=allow_fire
+                )
             used_yolo = detected
         if not detected and allow_fire:
             detected, confidence, bbox = detect_fire_in_rgb(frame, confidence_threshold)
@@ -1340,33 +1437,35 @@ class StreamMonitorWorker:
 
         # Post-YOLO physics gate: reject matte red jackets / orange shirt prints lacking a luminous fire core
         if label == "fire" and not has_luminous_fire_core(frame, bbox):
-            self._consecutive_hits[key] = 0
+            prev_hits = self._consecutive_hits.get(key, 0)
+            self._consecutive_hits[key] = max(0, prev_hits - 1) if (used_yolo and prev_hits >= 1) else 0
             return False, 0.0, None
 
-        # Small night-time glare / streetlamps / vehicle lights (<3% frame) must exceed 0.72 confidence
+        # Small night-time glare / streetlamps (<3% frame) must exceed 0.62 confidence
         area_ratio = max(0.0, (bbox["x2"] - bbox["x1"]) * (bbox["y2"] - bbox["y1"]))
-        if used_yolo and label == "fire" and area_ratio < 0.03 and float(frame.mean()) < 90.0 and confidence < 0.72:
+        if used_yolo and label == "fire" and area_ratio < 0.03 and float(frame.mean()) < 90.0 and confidence < 0.62:
             self._consecutive_hits[key] = 0
             return False, confidence, None
 
         # Require temporal flicker for fire unless YOLO confidence >= 0.90; smoke drifts smoothly at >= 0.55
+        has_flicker = is_flickering_flame(prev, frame, bbox, min_flicker_diff=2.0)
         flicker_ok = (
             (used_yolo and label == "smoke" and confidence >= 0.55)
             or (used_yolo and confidence >= 0.90)
-            or is_flickering_flame(prev, frame, bbox, min_flicker_diff=3.5)
+            or has_flicker
         )
         if not flicker_ok:
             # Static light source / red jacket / wooden wall / skin -> reset hits
             self._consecutive_hits[key] = 0
             return False, confidence, None
 
-        # Static parked headlight/ground-glow at night has near-zero box jitter (<3.5% area change)
+        # Static parked headlight/ground-glow at night has near-zero box jitter AND near-zero internal flicker
         prev_fb = self._prev_fire_bbox.get(camera_id)
         self._prev_fire_bbox[camera_id] = bbox
         if used_yolo and label == "fire" and confidence < 0.90 and float(frame.mean()) < 90.0 and prev_fb is not None:
             prev_area = max(1e-6, (prev_fb["x2"] - prev_fb["x1"]) * (prev_fb["y2"] - prev_fb["y1"]))
             area_jitter = abs(area_ratio - prev_area) / prev_area
-            if _bbox_iou(bbox, prev_fb) >= 0.92 and area_jitter < 0.035:
+            if _bbox_iou(bbox, prev_fb) >= 0.92 and area_jitter < 0.035 and not has_flicker:
                 self._consecutive_hits[key] = 0
                 return False, confidence, None
 
@@ -1551,7 +1650,7 @@ class StreamMonitorWorker:
         if fire_cfg or smoke_cfg:
             fire_cnt = self._fire_frame_count.get(camera_id, 0) + 1
             self._fire_frame_count[camera_id] = fire_cnt
-            if (fire_cnt % 3) == 1:
+            if (fire_cnt % 2) == 1:
                 active_fire_cfg = fire_cfg or smoke_cfg
                 assert active_fire_cfg is not None
                 tasks.append(
@@ -1702,11 +1801,11 @@ class StreamMonitorWorker:
             return
 
         label = self._last_label.get(camera_id, "fire")
-        fire_min_conf = max(0.75, float(fire_cfg.get("confidenceThreshold", 0.75)))
+        fire_min_conf = max(0.62, float(fire_cfg.get("confidenceThreshold", 0.62)))
         if label == "fire" and confidence < fire_min_conf:
             self._consecutive_hits[(camera_id, "fire-detector-v1")] = 0
             logger.info(
-                "[FIRE SUPPRESSED] camera=%s conf=%.2f min_conf=%.2f reason=below_75_floor",
+                "[FIRE SUPPRESSED] camera=%s conf=%.2f min_conf=%.2f reason=below_62_floor",
                 camera_id,
                 confidence,
                 fire_min_conf,
@@ -1755,7 +1854,7 @@ class StreamMonitorWorker:
 
         now = time.monotonic()
         risk_level = "LOW_FLAME" if severity in ("LOW", "MEDIUM") else "DANGER"
-        detections = (
+        detections: list[dict] = (
             [
                 {
                     "label": label,
@@ -1770,7 +1869,40 @@ class StreamMonitorWorker:
             else []
         )
 
-        show_live_box = (label == "smoke" and confidence >= 0.55) or (confidence >= 0.75)
+        # Collect additional independent fire/smoke spots (e.g. 2+ fires in one camera)
+        if bbox and self._yolo.available and hasattr(self._yolo, "detect_all"):
+            extra_hits = self._yolo.detect_all(
+                frame,
+                fire_min_conf,
+                allow_smoke=allow_smoke,
+                allow_fire=allow_fire,
+                max_boxes=5,
+            )
+            for econf, ebox, elabel in extra_hits:
+                if _bbox_iou(ebox, bbox) >= 0.30:
+                    continue
+                if elabel == "fire" and (econf < fire_min_conf or not has_luminous_fire_core(frame, ebox)):
+                    continue
+                if exclusion_zones and _box_in_exclusion(ebox, exclusion_zones):
+                    continue
+                if elabel == "fire" and person_boxes and econf < 0.88 and any(_box_overlap_ratio(ebox, p["bbox"]) >= 0.40 for p in person_boxes):
+                    continue
+                if elabel == "fire" and vehicle_boxes and econf < 0.92 and any(_box_overlap_ratio(ebox, v["bbox"]) >= 0.30 or _bbox_iou(ebox, v["bbox"]) >= 0.15 for v in vehicle_boxes):
+                    continue
+                earea = max(0.0, (ebox["x2"] - ebox["x1"]) * (ebox["y2"] - ebox["y1"]))
+                esev = classify_severity(econf, shadow_mode=settings.shadow_mode, area_ratio=earea) or severity
+                detections.append(
+                    {
+                        "label": elabel,
+                        "modelSlug": "fire-detector-v1",
+                        "confidence": econf,
+                        "severity": esev,
+                        "riskLevel": "LOW_FLAME" if esev in ("LOW", "MEDIUM") else "DANGER",
+                        "bbox": ebox,
+                    }
+                )
+
+        show_live_box = (label == "smoke" and confidence >= 0.55) or (confidence >= 0.62)
         if detections and show_live_box:
             if live_boxes_sink is not None:
                 live_boxes_sink.extend(detections)
@@ -1790,10 +1922,15 @@ class StreamMonitorWorker:
 
         key = (camera_id, "fire-detector-v1")
         last_ts = self._last_alert_at.get(key)
-        if last_ts is not None and (now - last_ts) < self.alert_interval_sec:
+        prev_area, prev_cnt = getattr(self, "_last_fire_alert_meta", {}).get(camera_id, (0.0, 0))
+        cur_area = area_ratio or 0.0
+        escalated = (prev_cnt > 0 and len(detections) > prev_cnt) or (prev_area > 0.0 and cur_area >= prev_area * 1.8)
+        if last_ts is not None and (now - last_ts) < self.alert_interval_sec and not escalated:
             return
 
         self._last_alert_at[key] = now
+        if hasattr(self, "_last_fire_alert_meta"):
+            self._last_fire_alert_meta[camera_id] = (cur_area, len(detections))
         raw_snap, annotated_snap = await asyncio.to_thread(
             save_rgb_snapshot, frame, camera_id, detections
         )
